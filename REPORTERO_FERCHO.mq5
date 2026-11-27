@@ -12,7 +12,7 @@
 #property copyright "Fernando"
 #property version   "1.00"
 
-input string InpUrl       = "https://bots-fernando.TU-SUBDOMINIO.workers.dev/api/ingest"; // Direccion de la web (/api/ingest)
+input string InpUrl       = "https://bots-fernando.fernandocasas1995.workers.dev/api/ingest"; // Direccion de la web (/api/ingest)
 input string InpClave     = "";        // Clave de ingesta (la misma que CLAVE_INGESTA en Cloudflare)
 input string InpBroker    = "";        // Nombre corto del broker (vacio = el de la cuenta)
 input int    InpMinutos   = 10;        // Cada cuantos minutos envia
@@ -111,15 +111,29 @@ bool Enviar(const string cuerpo)
    return(true);
   }
 
+// sin clave: deja el paquete en MQL5\Files\REPORTERO_FERCHO.json (no envia nada a internet)
+bool Guardar(const string cuerpo)
+  {
+   int h = FileOpen("REPORTERO_FERCHO.json", FILE_WRITE | FILE_BIN);
+   if(h == INVALID_HANDLE) { PrintFormat("REPORTERO: no se pudo escribir el archivo (error %d)", GetLastError()); return(false); }
+   uchar b[];
+   int n = StringToCharArray(cuerpo, b, 0, StringLen(cuerpo), CP_UTF8);
+   FileWriteArray(h, b, 0, n);
+   FileClose(h);
+   PrintFormat("REPORTERO: sin clave -> guardado en Files\\REPORTERO_FERCHO.json (%d bytes)", n);
+   return(true);
+  }
+
 void OnStart()
   {
-   if(InpClave == "") { Print("REPORTERO: falta la clave de ingesta (InpClave). No se envia nada."); return; }
+   if(InpClave == "") Print("REPORTERO: sin clave de ingesta: solo guarda el archivo local, no envia nada.");
    bool primero = true;
    while(!IsStopped())
      {
       if(TerminalInfoInteger(TERMINAL_CONNECTED))
         {
-         if(Enviar(Paquete(primero ? InpDiasPrimero : InpDiasLuego))) primero = false;
+         if(InpClave == "") Guardar(Paquete(InpDiasPrimero));
+         else if(Enviar(Paquete(primero ? InpDiasPrimero : InpDiasLuego))) primero = false;
         }
       for(int s = 0; s < InpMinutos * 60 && !IsStopped(); s++) Sleep(1000);
      }

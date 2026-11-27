@@ -1,4 +1,4 @@
-// bots-fernando — tablero de los bots FERCHO de todos los brokers (v2, 27-nov-2026)
+// bots-fernando — tablero de los bots FERCHO de todos los brokers (v2.1, 27-nov-2026)
 // POST /api/ingest (cabecera X-Clave = secreto CLAVE_INGESTA): lo envia el servicio MQL5 de cada terminal
 // GET  /api/resumen : cuentas, ranking por motor y cuenta, activos, curvas y comparacion de la misma entrada entre brokers
 // GET  /            : tablero (instalable como app: /manifest.json + /sw.js)
@@ -253,7 +253,8 @@ function inicio() {
       '<div class="' + cls(g) + '">' + sg(g) + ' $' + (c.ganancia_pct !== null ? ' (' + sg(c.ganancia_pct) + ' %)' : ' cerrado') + '</div>' +
       '<div class="s">hoy <span class="' + cls(c.hoy) + '">' + sg(c.hoy) + '</span> · hace ' + hace(c.actualizado) + '</div></div>';
   }).join('');
-  var top = D.ranking.slice(0, 10).concat(D.ranking.slice(-3).filter(function (r) { return r.neto < 0 && D.ranking.indexOf(r) >= 10; }));
+  var R = D.ranking.filter(function (r) { return r.bot !== 'Otro'; });
+  var top = R.slice(0, 10).concat(R.slice(-3).filter(function (r) { return r.neto < 0 && R.indexOf(r) >= 10; }));
   barrasH('g-top', top.map(function (r) { return r.activo + ' · ' + r.bot + ' ' + r.motor + ' · ' + r.broker; }), top.map(function (r) { return r.neto; }));
   var fechas = [...new Set([].concat.apply([], D.cuentas.map(function (c) { return c.curva.map(function (p) { return p[0]; }); })))].sort();
   grafico('g-curvas', { type: 'line', data: { labels: fechas.map(function (d) { return d.slice(5); }), datasets: D.cuentas.map(function (c) {
@@ -279,20 +280,21 @@ function ranking() {
   }).join('') || '<div class="s">Sin datos</div>';
 }
 function activos() {
-  var act = [...new Set(D.ranking.map(function (r) { return r.activo; }))];
-  var tot = act.map(function (a) { return D.ranking.filter(function (r) { return r.activo === a; }).reduce(function (s, r) { return s + r.neto; }, 0); });
+  var RK = D.ranking.filter(function (r) { return r.bot !== 'Otro'; });
+  var act = [...new Set(RK.map(function (r) { return r.activo; }))];
+  var tot = act.map(function (a) { return RK.filter(function (r) { return r.activo === a; }).reduce(function (s, r) { return s + r.neto; }, 0); });
   var orden = act.map(function (a, i) { return [a, tot[i]]; }).sort(function (x, y) { return y[1] - x[1]; }).map(function (x) { return x[0]; });
   alto('g-activos', orden.length * D.cuentas.length * 0.7);
   grafico('g-activos', { type: 'bar', data: { labels: orden, datasets: D.cuentas.map(function (c) {
     return { label: c.nombre, backgroundColor: colorCta(c.cuenta), borderRadius: 4, data: orden.map(function (a) {
-      return D.ranking.filter(function (r) { return r.activo === a && r.cuenta === c.cuenta; }).reduce(function (s, r) { return s + r.neto; }, 0); }) };
+      return RK.filter(function (r) { return r.activo === a && r.cuenta === c.cuenta; }).reduce(function (s, r) { return s + r.neto; }, 0); }) };
   }) }, options: { indexAxis: 'y', maintainAspectRatio: false, plugins: { tooltip: { callbacks: { label: function (c) { return c.dataset.label + ': ' + sg(c.raw) + ' $'; } } } } } });
-  var bots = [...new Set(D.ranking.map(function (r) { return r.bot + ' ' + r.motor + ' · ' + r.activo; }))];
-  var vb = bots.map(function (b) { return [b, D.ranking.filter(function (r) { return r.bot + ' ' + r.motor + ' · ' + r.activo === b; }).reduce(function (s, r) { return s + r.neto; }, 0)]; }).sort(function (x, y) { return y[1] - x[1]; });
+  var bots = [...new Set(RK.map(function (r) { return r.bot + ' ' + r.motor + ' · ' + r.activo; }))];
+  var vb = bots.map(function (b) { return [b, RK.filter(function (r) { return r.bot + ' ' + r.motor + ' · ' + r.activo === b; }).reduce(function (s, r) { return s + r.neto; }, 0)]; }).sort(function (x, y) { return y[1] - x[1]; });
   barrasH('g-bots', vb.map(function (x) { return x[0]; }), vb.map(function (x) { return Math.round(x[1]); }));
 }
 function comparar() {
-  var C = D.comparar.slice().sort(function (a, b) { return b.senales - a.senales; });
+  var C = D.comparar.filter(function (c) { return Object.keys(c.comun).length >= 2; }).sort(function (a, b) { return b.en_todas - a.en_todas; });
   var ctas = D.cuentas.map(function (c) { return c.cuenta; });
   alto('g-comp', C.length * ctas.length * 0.7);
   grafico('g-comp', { type: 'bar', data: { labels: C.map(function (c) { return c.activo + ' · ' + c.bot + ' ' + c.motor; }), datasets: ctas.map(function (id) {
