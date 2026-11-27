@@ -1,0 +1,11 @@
+name = "bots-fernando"
+main = "index.js"
+compatibility_date = "2026-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "bots-fernando"
+database_id = "f096d5c0-44b2-42f9-ae79-d0177ec248f8"
+
+# Secreto (no va en el repositorio): CLAVE_INGESTA
+# Se pone en el panel de Cloudflare: Workers > bots-fernando > Settings > Variables and Secrets.
