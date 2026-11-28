@@ -33,14 +33,22 @@ async function ingest(req, env) {
   st.push(env.DB.prepare('INSERT OR REPLACE INTO fotos (cuenta, ts, balance, equidad) VALUES (?1,?2,?3,?4)')
     .bind(id, ahora.slice(0, 16), c.balance, c.equidad));
   for (const x of d.deals || []) {
-    st.push(env.DB.prepare(`INSERT OR REPLACE INTO deals (cuenta, ticket, posicion, tiempo, simbolo, tipo, entrada, volumen, precio, profit, swap,
-        comision, fee, magic, comentario) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)`)
+    // Una operacion cerrada no cambia: si ya esta guardada no se vuelve a escribir (antes se reescribian ~900 cada 10 min
+    // y eso agotaba el limite diario de escrituras de D1 de toda la cuenta, que comparten las demas apps).
+    st.push(env.DB.prepare(`INSERT INTO deals (cuenta, ticket, posicion, tiempo, simbolo, tipo, entrada, volumen, precio, profit, swap,
+        comision, fee, magic, comentario) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(cuenta, ticket) DO NOTHING`)
       .bind(id, x.ticket, x.posicion, x.tiempo, x.simbolo, x.tipo, x.entrada, x.volumen, x.precio, x.profit, x.swap, x.comision, x.fee || 0, x.magic, x.comentario || ''));
   }
-  st.push(env.DB.prepare('DELETE FROM posiciones WHERE cuenta = ?1').bind(id));
+  // Posiciones: se borran solo las que ya cerraron y se actualizan solo las que cambiaron (cada fila escrita cuenta para el limite).
+  st.push(env.DB.prepare('DELETE FROM posiciones WHERE cuenta = ?1 AND ticket NOT IN (SELECT value FROM json_each(?2))')
+    .bind(id, JSON.stringify((d.posiciones || []).map(p => p.ticket))));
   for (const p of d.posiciones || []) {
     st.push(env.DB.prepare(`INSERT INTO posiciones (cuenta, ticket, simbolo, tipo, volumen, precio, sl, tp, profit, swap, magic, tiempo)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)`)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(cuenta, ticket) DO UPDATE SET simbolo=excluded.simbolo, tipo=excluded.tipo,
+        volumen=excluded.volumen, precio=excluded.precio, sl=excluded.sl, tp=excluded.tp, profit=excluded.profit, swap=excluded.swap,
+        magic=excluded.magic, tiempo=excluded.tiempo
+        WHERE posiciones.volumen IS NOT excluded.volumen OR posiciones.sl IS NOT excluded.sl OR posiciones.tp IS NOT excluded.tp
+           OR posiciones.profit IS NOT excluded.profit OR posiciones.swap IS NOT excluded.swap OR posiciones.precio IS NOT excluded.precio`)
       .bind(id, p.ticket, p.simbolo, p.tipo, p.volumen, p.precio, p.sl, p.tp, p.profit, p.swap, p.magic, p.tiempo));
   }
   for (let i = 0; i < st.length; i += 90) await env.DB.batch(st.slice(i, i + 90));
