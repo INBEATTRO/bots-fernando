@@ -1,23 +1,25 @@
 //+------------------------------------------------------------------+
 //|                                             REPORTERO_FERCHO.mq5 |
-//|  27-nov-2026 · Servicio de SOLO LECTURA: cada N minutos envia a   |
-//|  la web bots-fernando (Cloudflare) el balance, las posiciones     |
-//|  abiertas y las operaciones cerradas de esta cuenta. No abre, no  |
-//|  cierra ni modifica nada, y no toca los bots.                     |
+//|  v2 28-nov-2026 · Servicio de SOLO LECTURA. Envia a la web       |
+//|  bots-fernando (Cloudflare) balance, posiciones abiertas y        |
+//|  operaciones cerradas SOLO CUANDO SE PIDE desde la app (boton     |
+//|  Actualizar) o en el pedido automatico diario de las 23:40 Lima.  |
+//|  Cada N minutos solo pregunta "¿hay pedido?" (no escribe nada en  |
+//|  Cloudflare). No abre, no cierra ni modifica nada.                |
 //|  Requisitos: Herramientas > Opciones > Asesores Expertos >        |
 //|  "Permitir WebRequest para las URL" con la direccion de la web.   |
 //|  Se arranca en Navegador > Servicios > clic derecho > Agregar.    |
 //+------------------------------------------------------------------+
 #property service
 #property copyright "Fernando"
-#property version   "1.00"
+#property version   "2.00"
 
 input string InpUrl       = "https://bots-fernando.fernandocasas1995.workers.dev/api/ingest"; // Direccion de la web (/api/ingest)
 input string InpClave     = "";        // Clave de ingesta (la misma que CLAVE_INGESTA en Cloudflare)
 input string InpBroker    = "";        // Nombre corto del broker (vacio = el de la cuenta)
-input int    InpMinutos   = 10;        // Cada cuantos minutos envia
+input int    InpMinPregunta   = 2;         // Cada cuantos minutos pregunta si hay pedido
 input int    InpDiasPrimero = 120;     // Primer envio: dias de historial
-input int    InpDiasLuego   = 10;      // Envios siguientes: dias de historial (se sobreescribe, no duplica)
+input int    InpDiasMargen   = 2;       // Envios siguientes: dias extra de margen (lo repetido no se vuelve a guardar)
 input double InpCapital   = 0.0;       // Capital inicial (0 = primer deposito del historial)
 
 string Esc(string s)
@@ -124,17 +126,49 @@ bool Guardar(const string cuerpo)
    return(true);
   }
 
+// pregunta a la web si hay un pedido de datos; devuelve la marca de tiempo del pedido ("" si no hay o falla)
+string LeerPedido()
+  {
+   string url = InpUrl; StringReplace(url, "/api/ingest", "/api/pedido");
+   char datos[], resp[]; string cab_resp;
+   ResetLastError();
+   int code = WebRequest("GET", url, "", 15000, datos, resp, cab_resp);
+   if(code != 200) return("");
+   string txt = CharArrayToString(resp, 0, WHOLE_ARRAY, CP_UTF8);
+   int i = StringFind(txt, "\"pedido\":\"");
+   if(i < 0) return("");
+   i += 10;
+   int j = StringFind(txt, "\"", i);
+   return(j > i ? StringSubstr(txt, i, j - i) : "");
+  }
+
 void OnStart()
   {
-   if(InpClave == "") Print("REPORTERO: sin clave de ingesta: solo guarda el archivo local, no envia nada.");
-   bool primero = true;
+   if(InpClave == "")
+     {
+      Print("REPORTERO: sin clave de ingesta: solo guarda el archivo local, no envia nada.");
+      while(!IsStopped()) { Guardar(Paquete(InpDiasPrimero)); for(int s = 0; s < 600 && !IsStopped(); s++) Sleep(1000); }
+      return;
+     }
+   string atendido = "";          // ultimo pedido ya respondido
+   datetime ultimoEnvio = 0;      // para mandar solo lo nuevo
+   bool arranque = true;          // al arrancar se envia una vez el historial completo
    while(!IsStopped())
      {
       if(TerminalInfoInteger(TERMINAL_CONNECTED))
         {
-         if(InpClave == "") Guardar(Paquete(InpDiasPrimero));
-         else if(Enviar(Paquete(primero ? InpDiasPrimero : InpDiasLuego))) primero = false;
+         string p = LeerPedido();
+         if(arranque || (p != "" && p != atendido))
+           {
+            int dias = InpDiasPrimero;
+            if(ultimoEnvio > 0) dias = (int)MathCeil((double)(TimeCurrent() - ultimoEnvio) / 86400.0) + InpDiasMargen;
+            if(Enviar(Paquete(MathMin(dias, InpDiasPrimero))))
+              {
+               atendido = p; ultimoEnvio = TimeCurrent(); arranque = false;
+               if(p != "") PrintFormat("REPORTERO: pedido %s atendido", p);
+              }
+           }
         }
-      for(int s = 0; s < InpMinutos * 60 && !IsStopped(); s++) Sleep(1000);
+      for(int s = 0; s < InpMinPregunta * 60 && !IsStopped(); s++) Sleep(1000);
      }
   }

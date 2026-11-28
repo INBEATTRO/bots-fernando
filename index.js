@@ -33,28 +33,37 @@ async function ingest(req, env) {
   st.push(env.DB.prepare('INSERT OR REPLACE INTO fotos (cuenta, ts, balance, equidad) VALUES (?1,?2,?3,?4)')
     .bind(id, ahora.slice(0, 16), c.balance, c.equidad));
   for (const x of d.deals || []) {
-    // Una operacion cerrada no cambia: si ya esta guardada no se vuelve a escribir (antes se reescribian ~900 cada 10 min
-    // y eso agotaba el limite diario de escrituras de D1 de toda la cuenta, que comparten las demas apps).
-    st.push(env.DB.prepare(`INSERT INTO deals (cuenta, ticket, posicion, tiempo, simbolo, tipo, entrada, volumen, precio, profit, swap,
-        comision, fee, magic, comentario) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(cuenta, ticket) DO NOTHING`)
+    st.push(env.DB.prepare(`INSERT OR IGNORE INTO deals (cuenta, ticket, posicion, tiempo, simbolo, tipo, entrada, volumen, precio, profit, swap,
+        comision, fee, magic, comentario) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)`)
       .bind(id, x.ticket, x.posicion, x.tiempo, x.simbolo, x.tipo, x.entrada, x.volumen, x.precio, x.profit, x.swap, x.comision, x.fee || 0, x.magic, x.comentario || ''));
   }
-  // Posiciones: se borran solo las que ya cerraron y se actualizan solo las que cambiaron (cada fila escrita cuenta para el limite).
-  st.push(env.DB.prepare('DELETE FROM posiciones WHERE cuenta = ?1 AND ticket NOT IN (SELECT value FROM json_each(?2))')
-    .bind(id, JSON.stringify((d.posiciones || []).map(p => p.ticket))));
+  st.push(env.DB.prepare('DELETE FROM posiciones WHERE cuenta = ?1').bind(id));
   for (const p of d.posiciones || []) {
     st.push(env.DB.prepare(`INSERT INTO posiciones (cuenta, ticket, simbolo, tipo, volumen, precio, sl, tp, profit, swap, magic, tiempo)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(cuenta, ticket) DO UPDATE SET simbolo=excluded.simbolo, tipo=excluded.tipo,
-        volumen=excluded.volumen, precio=excluded.precio, sl=excluded.sl, tp=excluded.tp, profit=excluded.profit, swap=excluded.swap,
-        magic=excluded.magic, tiempo=excluded.tiempo
-        WHERE posiciones.volumen IS NOT excluded.volumen OR posiciones.sl IS NOT excluded.sl OR posiciones.tp IS NOT excluded.tp
-           OR posiciones.profit IS NOT excluded.profit OR posiciones.swap IS NOT excluded.swap OR posiciones.precio IS NOT excluded.precio`)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)`)
       .bind(id, p.ticket, p.simbolo, p.tipo, p.volumen, p.precio, p.sl, p.tp, p.profit, p.swap, p.magic, p.tiempo));
   }
   for (let i = 0; i < st.length; i += 90) await env.DB.batch(st.slice(i, i + 90));
   return json({ ok: true, cuenta: id, deals: (d.deals || []).length, posiciones: (d.posiciones || []).length });
 }
 
+
+// --- actualizacion a pedido: la app deja un pedido, los reporteros preguntan (lectura barata) y solo entonces envian ---
+async function leerPedido(env) {
+  try { const r = await env.DB.prepare("SELECT valor FROM estado WHERE clave = 'pedido'").first(); return r ? r.valor : ''; }
+  catch (e) { return ''; }                                     // tabla aun no creada: no hay pedido
+}
+async function pedir(env) {
+  const prev = await leerPedido(env), ahora = new Date().toISOString();
+  if (prev && Date.now() - Date.parse(prev) < 60e3) return { ok: true, pedido: prev, nuevo: false };   // evita pedidos repetidos
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS estado (clave TEXT PRIMARY KEY, valor TEXT)').run();
+  await env.DB.prepare("INSERT INTO estado (clave, valor) VALUES ('pedido', ?1) ON CONFLICT(clave) DO UPDATE SET valor = ?1").bind(ahora).run();
+  return { ok: true, pedido: ahora, nuevo: true };
+}
+async function estadoCuentas(env) {
+  const { results } = await env.DB.prepare('SELECT cuenta, broker, real, actualizado FROM cuentas ORDER BY real DESC, broker').all();
+  return { pedido: await leerPedido(env), cuentas: results };
+}
 
 const ms = t => Date.parse(t.replace(' ', 'T') + 'Z');
 const r2 = x => Math.round(x * 100) / 100;
@@ -235,6 +244,9 @@ export default {
         if (!env.CLAVE_INGESTA || req.headers.get('X-Clave') !== env.CLAVE_INGESTA) return json({ ok: false, error: 'clave' }, 401);
         return json(await fotoDiaria(env));
       }
+      if (u.pathname === '/api/pedido') return json({ pedido: await leerPedido(env) });
+      if (u.pathname === '/api/pedir' && req.method === 'POST') return json(await pedir(env));
+      if (u.pathname === '/api/estado') return json(await estadoCuentas(env));
       if (u.pathname === '/manifest.json') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
       if (u.pathname === '/sw.js') return new Response(SW, { headers: { 'content-type': 'text/javascript' } });
       if (u.pathname === '/icon-192.png') return png(ICON192);
@@ -246,7 +258,9 @@ export default {
     }
   },
   async scheduled(evento, env, ctx) {
-    ctx.waitUntil(fotoDiaria(env));
+    // 04:40 UTC (23:40 Lima): pide datos frescos a los terminales; 04:55 UTC (23:55 Lima): foto del diagnostico
+    if (evento.cron === '40 4 * * *') ctx.waitUntil(pedir(env));
+    else ctx.waitUntil(fotoDiaria(env));
   },
 };
 
@@ -279,6 +293,7 @@ nav{position:fixed;bottom:0;left:0;right:0;background:#121520ee;border-top:1px s
 nav button{background:none;border:0;color:var(--s);font-size:11px;display:flex;flex-direction:column;align-items:center;gap:2px;padding:2px 6px}
 nav button b{font-size:18px;line-height:1}nav button.on{color:var(--a)}
 .vista{display:none}.vista.on{display:block}canvas{max-width:100%}.cv{position:relative;height:300px}
+#act{background:var(--p2);color:var(--t);border:1px solid var(--b);border-radius:10px;padding:7px 12px;font-weight:600}#act:disabled{opacity:.5}
 #instalar{display:none;background:var(--a);color:#06101f;border:0;border-radius:10px;padding:7px 12px;font-weight:600}
 .leyenda{font-size:12px;color:var(--s);margin-top:8px}
 .bot{background:var(--p);border:1px solid var(--b);border-radius:14px;padding:12px;margin-bottom:10px;cursor:pointer}
@@ -293,7 +308,8 @@ nav button b{font-size:18px;line-height:1}nav button.on{color:var(--a)}
 #modal .x{float:right;background:var(--p2);color:var(--t);border:0;border-radius:8px;padding:6px 10px}
 table.d{width:100%;border-collapse:collapse;font-size:13px}table.d td,table.d th{padding:6px;border-bottom:1px solid var(--b);text-align:left}
 </style></head><body>
-<header><div><h1>Bots FERCHO</h1><div class="s" id="gen">cargando…</div></div><button id="instalar">Instalar app</button></header>
+<header><div><h1>Bots FERCHO</h1><div class="s" id="gen">cargando…</div></div><div style="display:flex;gap:6px"><button id="instalar">Instalar app</button><button id="act">⟳ Actualizar</button></div></header>
+<div id="avisoAct" class="s" style="display:none;padding:0 16px 6px"></div>
 <main>
 <section class="vista on" id="v-inicio">
  <h2>Cuentas reales</h2><div class="cards" id="c-real"></div>
@@ -486,8 +502,24 @@ document.querySelectorAll('nav button').forEach(function (b) { b.onclick = funct
   document.querySelectorAll('.vista').forEach(function (v) { v.classList.toggle('on', v.id === 'v-' + actual); }); VISTAS[actual](); window.scrollTo(0, 0); }; });
 $('#modal').onclick = function (e) { if (e.target.id === 'modal') $('#modal').style.display = 'none'; };
 function cargar() { fetch('/api/resumen').then(function (r) { return r.json(); }).then(function (d) { D = d;
-  $('#gen').textContent = 'Actualizado ' + new Date(d.generado).toLocaleString('es-PE') + ' · se refresca solo'; VISTAS[actual](); }); }
-cargar(); setInterval(function () { if ($('#modal').style.display !== 'block') cargar(); }, 120000);
+  var ult = (d.cuentas || []).map(function (c) { return c.actualizado; }).sort().pop();
+  $('#gen').textContent = 'Datos de los terminales: ' + (ult ? new Date(ult).toLocaleString('es-PE') : '—') + ' · toca Actualizar para pedir datos nuevos'; VISTAS[actual](); }); }
+cargar();
+// pedir datos a MetaTrader: se deja un pedido y se espera a que cada terminal responda (preguntan cada pocos minutos)
+function seguirPedido(p, t0) {
+  fetch('/api/estado').then(function (r) { return r.json(); }).then(function (e) {
+    var listos = 0, txt = e.cuentas.map(function (c) { var ok = c.actualizado && c.actualizado >= p; if (ok) listos++;
+      return (ok ? '✓ ' : '… ') + c.broker.split(' ')[0] + (c.real ? ' (real)' : ''); }).join('   ');
+    $('#avisoAct').style.display = 'block'; $('#avisoAct').textContent = 'Pedido enviado. ' + txt;
+    if (listos === e.cuentas.length || Date.now() - t0 > 8 * 60e3) {
+      $('#avisoAct').textContent = (listos === e.cuentas.length ? 'Listo: ' : 'Respondieron ' + listos + ' de ' + e.cuentas.length + ' (¿terminal apagado?): ') + txt;
+      $('#act').disabled = false; cargar(); setTimeout(function () { $('#avisoAct').style.display = 'none'; }, 15000);
+    } else setTimeout(function () { seguirPedido(p, t0); }, 15000);
+  }).catch(function () { setTimeout(function () { seguirPedido(p, t0); }, 15000); });
+}
+$('#act').onclick = function () { $('#act').disabled = true;
+  fetch('/api/pedir', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (x) { seguirPedido(x.pedido, Date.now()); })
+  .catch(function () { $('#act').disabled = false; }); };
 var pedido; window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); pedido = e; $('#instalar').style.display = 'block'; });
 $('#instalar').onclick = function () { if (pedido) { pedido.prompt(); pedido = null; $('#instalar').style.display = 'none'; } };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');

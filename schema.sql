@@ -6,3 +6,5 @@ CREATE INDEX IF NOT EXISTS deals_magic ON deals (cuenta, magic, tiempo);
 CREATE TABLE IF NOT EXISTS posiciones (cuenta TEXT, ticket INTEGER, simbolo TEXT, tipo INTEGER, volumen REAL, precio REAL, sl REAL, tp REAL, profit REAL, swap REAL, magic INTEGER, tiempo TEXT, PRIMARY KEY (cuenta, ticket));
 CREATE TABLE IF NOT EXISTS bots (magic INTEGER PRIMARY KEY, bot TEXT, motor TEXT, activo TEXT, velocidad TEXT, min_ops INTEGER, pf_min REAL, nota TEXT);
 CREATE TABLE IF NOT EXISTS diagnostico (fecha TEXT, ambito TEXT, magic INTEGER, ops INTEGER, gan INTEGER, neto REAL, pf REAL, acierto REAL, acierto_nec REAL, faltan INTEGER, estado TEXT, PRIMARY KEY (fecha, ambito, magic));
+-- 28-nov-2026: actualizacion a pedido (clave 'pedido' = ultima vez que se pidieron datos desde la app)
+CREATE TABLE IF NOT EXISTS estado (clave TEXT PRIMARY KEY, valor TEXT);
