@@ -51,8 +51,8 @@ async function ingest(req, env) {
     st.push(env.DB.prepare(`CREATE TABLE IF NOT EXISTS terminales (cuenta TEXT PRIMARY KEY, algo INTEGER, graficos INTEGER, bots INTEGER, actualizado TEXT)`));
     st.push(env.DB.prepare(`INSERT INTO terminales (cuenta, algo, graficos, bots, actualizado) VALUES (?1,?2,?3,?4,?5)
         ON CONFLICT(cuenta) DO UPDATE SET algo=?2, graficos=?3, bots=?4, actualizado=?5`)
-      .bind(id, d.terminal?.algo ? 1 : 0, d.terminal?.graficos ?? null, d.bots_activos.length, ahora));
-    for (const b of d.bots_activos) {
+      .bind(id, d.terminal?.algo ? 1 : 0, d.terminal?.graficos ?? null, d.bots_activos.filter(b => b && b.ea).length, ahora));
+    for (const b of d.bots_activos.filter(b => b && b.ea)) {   // sin nombre = grafico del Probador u otro sin EA real
       st.push(env.DB.prepare(`INSERT INTO activos (cuenta, ea, simbolo, tf, desde, visto) VALUES (?1,?2,?3,?4,?5,?5)
           ON CONFLICT(cuenta, ea, simbolo, tf) DO UPDATE SET visto=?5`).bind(id, b.ea || '', b.simbolo || '', b.tf || '', ahora));
     }
