@@ -1,4 +1,4 @@
-// bots-fernando — tablero de los bots FERCHO de todos los brokers (v3, 28-nov-2026)
+// bots-fernando — tablero de los bots FERCHO de todos los brokers (v3.3, 29-nov-2026: bots activos por terminal)
 // POST /api/ingest (cabecera X-Clave = secreto CLAVE_INGESTA): lo envia el servicio MQL5 de cada terminal
 // GET  /api/resumen : cuentas, ranking por motor y cuenta, activos, curvas y comparacion de la misma entrada entre brokers
 // GET  /            : tablero (instalable como app: /manifest.json + /sw.js)
@@ -43,8 +43,23 @@ async function ingest(req, env) {
         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)`)
       .bind(id, p.ticket, p.simbolo, p.tipo, p.volumen, p.precio, p.sl, p.tp, p.profit, p.swap, p.magic, p.tiempo));
   }
+  // v3.3: bots puestos en los graficos (reportero v2.2). Se guarda cuando se vio cada uno por ultima vez:
+  // el que estaba y ya no aparece queda marcado como "falta" hasta 7 dias.
+  if (Array.isArray(d.bots_activos)) {
+    st.push(env.DB.prepare(`CREATE TABLE IF NOT EXISTS activos (cuenta TEXT, ea TEXT, simbolo TEXT, tf TEXT, desde TEXT, visto TEXT,
+        PRIMARY KEY (cuenta, ea, simbolo, tf))`));
+    st.push(env.DB.prepare(`CREATE TABLE IF NOT EXISTS terminales (cuenta TEXT PRIMARY KEY, algo INTEGER, graficos INTEGER, bots INTEGER, actualizado TEXT)`));
+    st.push(env.DB.prepare(`INSERT INTO terminales (cuenta, algo, graficos, bots, actualizado) VALUES (?1,?2,?3,?4,?5)
+        ON CONFLICT(cuenta) DO UPDATE SET algo=?2, graficos=?3, bots=?4, actualizado=?5`)
+      .bind(id, d.terminal?.algo ? 1 : 0, d.terminal?.graficos ?? null, d.bots_activos.length, ahora));
+    for (const b of d.bots_activos) {
+      st.push(env.DB.prepare(`INSERT INTO activos (cuenta, ea, simbolo, tf, desde, visto) VALUES (?1,?2,?3,?4,?5,?5)
+          ON CONFLICT(cuenta, ea, simbolo, tf) DO UPDATE SET visto=?5`).bind(id, b.ea || '', b.simbolo || '', b.tf || '', ahora));
+    }
+    st.push(env.DB.prepare("DELETE FROM activos WHERE cuenta = ?1 AND visto < ?2").bind(id, new Date(Date.now() - 7 * 86400e3).toISOString()));
+  }
   for (let i = 0; i < st.length; i += 90) await env.DB.batch(st.slice(i, i + 90));
-  return json({ ok: true, cuenta: id, deals: (d.deals || []).length, posiciones: (d.posiciones || []).length });
+  return json({ ok: true, cuenta: id, deals: (d.deals || []).length, posiciones: (d.posiciones || []).length, bots: (d.bots_activos || []).length });
 }
 
 
@@ -207,8 +222,29 @@ function calcular({ cuentas, pos, abiertas, bots }) {
     reglas: { pf_min: PF_MIN, min_ops: MIN_OPS } };
 }
 
+// bots activos por terminal: lo que hay puesto en los graficos, lo que falto en el ultimo reporte y lo que no esta en el catalogo
+async function botsActivos(env, catalogo) {
+  let filas = [], terms = [];
+  try {
+    filas = (await env.DB.prepare('SELECT * FROM activos ORDER BY cuenta, ea').all()).results;
+    terms = (await env.DB.prepare('SELECT * FROM terminales').all()).results;
+  } catch (e) { return { terminales: [], bots: [] }; }
+  const ult = Object.fromEntries(terms.map(t => [t.cuenta, t.actualizado]));
+  const codigos = new Set(Object.values(catalogo).map(b => b.bot).concat(Object.values(MOTORES).map(x => x[0])));
+  const bots = filas.map(f => {
+    const m = /([A-Z]{2}-\d+)/.exec(f.ea), codigo = m ? m[1] : null;
+    const corre = ult[f.cuenta] && f.visto >= ult[f.cuenta];
+    const v = /_v(\d+)_(\d+)/.exec(f.ea);
+    return { cuenta: f.cuenta, ea: f.ea, simbolo: f.simbolo, tf: f.tf, codigo, version: v ? v[1] + '.' + v[2] : null,
+      registrado: !!codigo && codigos.has(codigo), estado: corre ? 'activo' : 'falta', desde: f.desde, visto: f.visto };
+  });
+  return { terminales: terms, bots };
+}
+
 async function resumen(env) {
-  const R = calcular(await datos(env));
+  const base = await datos(env);
+  const R = calcular(base);
+  R.activos = await botsActivos(env, base.bots);
   try {
     R.diario = (await env.DB.prepare("SELECT * FROM diagnostico WHERE fecha >= date('now','-45 day') ORDER BY fecha").all()).results;
   } catch (e) { R.diario = []; }
@@ -318,6 +354,9 @@ table.d{width:100%;border-collapse:collapse;font-size:13px}table.d td,table.d th
 <section class="vista on" id="v-inicio">
  <h2>Cuentas reales</h2><div class="cards" id="c-real"></div>
  <h2>Cuentas demo (pruebas)</h2><div class="cards" id="c-demo"></div>
+ <h2>Bots activos por plataforma</h2><div class="cards" id="act-res"></div>
+ <div class="chips" id="f-act" style="margin-top:8px"></div><div class="box list" id="act-lista"></div>
+ <div class="leyenda">Lo que está puesto en los gráficos de cada terminal, opere o no. <span class="r">Falta</span> = estaba y en el último reporte ya no aparece. <span class="n">Sin registrar</span> = su código no está en el catálogo de bots.</div>
  <h2>Top motores</h2><div class="chips" id="f-top"></div><div class="box"><div class="cv"><canvas id="g-top"></canvas></div>
  <div class="leyenda">Ganancia en dólares de lo ya cerrado. Verde gana, rojo pierde.</div></div>
  <h2>Evolución de cada cuenta (% sobre lo cerrado)</h2><div class="box"><canvas id="g-curvas" height="220"></canvas></div>
@@ -394,6 +433,33 @@ function inicio() {
     var m = Object.fromEntries(c.curva), u = null;
     return { label: c.nombre + (c.real ? ' (real)' : ''), data: fe.map(function (d) { if (d in m) u = m[d]; return u; }), borderColor: colorCta(c.cuenta), borderDash: c.real ? [] : [5, 3], tension: .25, pointRadius: 2, spanGaps: true };
   }) }, options: { plugins: { tooltip: { callbacks: { label: function (c) { return c.dataset.label + ': ' + f(c.raw, 1) + ' %'; } } } }, scales: { y: { ticks: { callback: function (v) { return v + ' %'; } } } } } });
+  activos();
+}
+var fAct = '';
+function activos() {
+  var A = D.activos || { terminales: [], bots: [] };
+  if (!A.terminales.length) { $('#act-res').innerHTML = '<div class="s">Aún sin datos: llegan con el reportero v2.2 al pulsar Actualizar.</div>'; $('#act-lista').innerHTML = ''; $('#f-act').innerHTML = ''; return; }
+  $('#act-res').innerHTML = A.terminales.map(function (t) {
+    var L = A.bots.filter(function (b) { return b.cuenta === t.cuenta; });
+    var on = L.filter(function (b) { return b.estado === 'activo'; }).length, falta = L.length - on;
+    var sinReg = L.filter(function (b) { return b.estado === 'activo' && !b.registrado; }).length;
+    var c = D.cuentas.find(function (x) { return x.cuenta === t.cuenta; }) || {};
+    return '<div class="card"><div class="s"><span style="color:' + colorCta(t.cuenta) + '">●</span> ' + nom(t.cuenta) + (c.real ? ' <span class="tag real">real</span>' : '') + '</div>' +
+      '<div class="big">' + on + ' <span class="s">bots activos</span></div>' +
+      '<div class="s">' + (t.algo ? '<span class="v">trading algorítmico ON</span>' : '<span class="r">trading algorítmico OFF</span>') + ' · ' + (t.graficos || 0) + ' gráficos</div>' +
+      (falta ? '<div class="r" style="font-size:13px">' + falta + ' falta' + (falta > 1 ? 'n' : '') + '</div>' : '') +
+      (sinReg ? '<div class="n" style="font-size:13px">' + sinReg + ' sin registrar</div>' : '') +
+      '<div class="s">reporte hace ' + hace(t.actualizado) + '</div></div>';
+  }).join('');
+  chips('#f-act', [['', 'Todas']].concat(A.terminales.map(function (t) { return [t.cuenta, nom(t.cuenta)]; })), fAct, function (k) { fAct = k; activos(); });
+  var L = A.bots.filter(function (b) { return !fAct || b.cuenta === fAct; });
+  L.sort(function (a, b) { return (a.estado === 'falta' ? 0 : 1) - (b.estado === 'falta' ? 0 : 1) || (a.codigo || 'zz').localeCompare(b.codigo || 'zz') || a.simbolo.localeCompare(b.simbolo); });
+  $('#act-lista').innerHTML = L.map(function (b) {
+    var est = b.estado === 'falta' ? '<span class="tag e-no">falta</span>' : !b.registrado ? '<span class="tag e-vigilar">sin registrar</span>' : '<span class="tag e-camino">activo</span>';
+    return '<div class="it"><div><div class="t1">' + (b.codigo || '¿?') + (b.version ? ' <span class="s">v' + b.version + '</span>' : '') + ' · ' + b.simbolo + ' ' + b.tf + '</div>' +
+      '<div class="t2">' + nom(b.cuenta) + ' · ' + b.ea + (b.estado === 'falta' ? ' · visto hace ' + hace(b.visto) : ' · desde ' + b.desde.slice(0, 10)) + '</div></div>' +
+      '<div class="val">' + est + '</div></div>';
+  }).join('') || '<div class="s">Sin bots en los gráficos.</div>';
 }
 function barra(valor, meta, max, color) {
   var p = Math.max(0, Math.min(100, valor / max * 100)), mp = Math.min(100, meta / max * 100);

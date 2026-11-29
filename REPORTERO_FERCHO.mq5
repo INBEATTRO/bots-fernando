@@ -1,18 +1,20 @@
 //+------------------------------------------------------------------+
 //|                                             REPORTERO_FERCHO.mq5 |
-//|  v2.1 28-nov-2026 · Servicio de SOLO LECTURA. Envia a la web     |
+//|  v2.2 29-nov-2026 · Servicio de SOLO LECTURA. Envia a la web     |
 //|  bots-fernando (Cloudflare) balance, posiciones abiertas y        |
 //|  operaciones cerradas SOLO CUANDO SE PIDE desde la app (boton     |
 //|  Actualizar) o en el barrido automatico diario de las 05:00 Lima. |
 //|  Cada 60 s solo pregunta "¿hay pedido?" (no escribe nada en      |
 //|  Cloudflare). No abre, no cierra ni modifica nada.                |
+//|  v2.2: tambien envia que bot (EA) esta puesto en cada grafico   |
+//|  abierto y si el trading algoritmico esta encendido.            |
 //|  Requisitos: Herramientas > Opciones > Asesores Expertos >        |
 //|  "Permitir WebRequest para las URL" con la direccion de la web.   |
 //|  Se arranca en Navegador > Servicios > clic derecho > Agregar.    |
 //+------------------------------------------------------------------+
 #property service
 #property copyright "Fernando"
-#property version   "2.10"
+#property version   "2.20"
 
 input string InpUrl       = "https://bots-fernando.fernandocasas1995.workers.dev/api/ingest"; // Direccion de la web (/api/ingest)
 input string InpClave     = "";        // Clave de ingesta (la misma que CLAVE_INGESTA en Cloudflare)
@@ -90,7 +92,24 @@ string Paquete(const int dias)
            ",\"tiempo\":\"" + Fecha((datetime)PositionGetInteger(POSITION_TIME)) + "\"}";
       primero = false;
      }
-   j += "]}";
+   j += "]";
+   // bots puestos en los graficos abiertos (aunque no tengan operaciones)
+   int graficos = 0; string bots = ""; primero = true;
+   long id = ChartFirst();
+   while(id >= 0 && graficos < 300)
+     {
+      graficos++;
+      string ea = ChartGetString(id, CHART_EXPERT_NAME);
+      if(ea != "")
+        {
+         bots += (primero ? "" : ",") + "{\"grafico\":" + IntegerToString(id) + ",\"ea\":\"" + Esc(ea) + "\",\"simbolo\":\"" + Esc(ChartSymbol(id)) +
+                 "\",\"tf\":\"" + StringSubstr(EnumToString(ChartPeriod(id)), 7) + "\"}";
+         primero = false;
+        }
+      id = ChartNext(id);
+     }
+   j += ",\"terminal\":{\"algo\":" + (TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ? "true" : "false") + ",\"graficos\":" + IntegerToString(graficos) +
+        ",\"nombre\":\"" + Esc(TerminalInfoString(TERMINAL_NAME)) + "\"},\"bots_activos\":[" + bots + "]}";
    return(j);
   }
 
