@@ -10,6 +10,6 @@ database_id = "f096d5c0-44b2-42f9-ae79-d0177ec248f8"
 # Secreto (no va en el repositorio): CLAVE_INGESTA
 # Se pone en el panel de Cloudflare: Workers > bots-fernando > Settings > Variables and Secrets.
 
-# Diagnostico automatico al cierre del dia: 04:55 UTC = 23:55 hora de Lima
+# Barrido diario 10:00 UTC = 05:00 Lima (pide datos) y foto del dia 10:15 UTC = 05:15 Lima
 [triggers]
-crons = ["40 4 * * *", "55 4 * * *"]
+crons = ["0 10 * * *", "15 10 * * *"]

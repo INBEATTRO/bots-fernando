@@ -53,16 +53,20 @@ async function leerPedido(env) {
   try { const r = await env.DB.prepare("SELECT valor FROM estado WHERE clave = 'pedido'").first(); return r ? r.valor : ''; }
   catch (e) { return ''; }                                     // tabla aun no creada: no hay pedido
 }
-async function pedir(env) {
+async function pedir(env, origen = 'app') {
   const prev = await leerPedido(env), ahora = new Date().toISOString();
   if (prev && Date.now() - Date.parse(prev) < 60e3) return { ok: true, pedido: prev, nuevo: false };   // evita pedidos repetidos
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS estado (clave TEXT PRIMARY KEY, valor TEXT)').run();
-  await env.DB.prepare("INSERT INTO estado (clave, valor) VALUES ('pedido', ?1) ON CONFLICT(clave) DO UPDATE SET valor = ?1").bind(ahora).run();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO estado (clave, valor) VALUES ('pedido', ?1) ON CONFLICT(clave) DO UPDATE SET valor = ?1").bind(ahora),
+    env.DB.prepare("INSERT INTO estado (clave, valor) VALUES ('origen', ?1) ON CONFLICT(clave) DO UPDATE SET valor = ?1").bind(origen)]);
   return { ok: true, pedido: ahora, nuevo: true };
 }
 async function estadoCuentas(env) {
   const { results } = await env.DB.prepare('SELECT cuenta, broker, real, actualizado FROM cuentas ORDER BY real DESC, broker').all();
-  return { pedido: await leerPedido(env), cuentas: results };
+  let origen = '';
+  try { const r = await env.DB.prepare("SELECT valor FROM estado WHERE clave = 'origen'").first(); origen = r ? r.valor : ''; } catch (e) {}
+  return { pedido: await leerPedido(env), origen, ahora: new Date().toISOString(), cuentas: results };
 }
 
 const ms = t => Date.parse(t.replace(' ', 'T') + 'Z');
@@ -258,8 +262,8 @@ export default {
     }
   },
   async scheduled(evento, env, ctx) {
-    // 04:40 UTC (23:40 Lima): pide datos frescos a los terminales; 04:55 UTC (23:55 Lima): foto del diagnostico
-    if (evento.cron === '40 4 * * *') ctx.waitUntil(pedir(env));
+    // 10:00 UTC (05:00 Lima): barrido diario, pide datos a los terminales; 10:15 UTC (05:15 Lima): foto del dia (diagnostico)
+    if (evento.cron === '0 10 * * *') ctx.waitUntil(pedir(env, 'barrido 5:00'));
     else ctx.waitUntil(fotoDiaria(env));
   },
 };
@@ -309,7 +313,7 @@ nav button b{font-size:18px;line-height:1}nav button.on{color:var(--a)}
 table.d{width:100%;border-collapse:collapse;font-size:13px}table.d td,table.d th{padding:6px;border-bottom:1px solid var(--b);text-align:left}
 </style></head><body>
 <header><div><h1>Bots FERCHO</h1><div class="s" id="gen">cargando…</div></div><div style="display:flex;gap:6px"><button id="instalar">Instalar app</button><button id="act">⟳ Actualizar</button></div></header>
-<div id="avisoAct" class="s" style="display:none;padding:0 16px 6px"></div>
+<div id="avisoAct" class="s" style="padding:0 16px 8px;line-height:1.6"></div>
 <main>
 <section class="vista on" id="v-inicio">
  <h2>Cuentas reales</h2><div class="cards" id="c-real"></div>
@@ -502,24 +506,45 @@ document.querySelectorAll('nav button').forEach(function (b) { b.onclick = funct
   document.querySelectorAll('.vista').forEach(function (v) { v.classList.toggle('on', v.id === 'v-' + actual); }); VISTAS[actual](); window.scrollTo(0, 0); }; });
 $('#modal').onclick = function (e) { if (e.target.id === 'modal') $('#modal').style.display = 'none'; };
 function cargar() { fetch('/api/resumen').then(function (r) { return r.json(); }).then(function (d) { D = d;
-  var ult = (d.cuentas || []).map(function (c) { return c.actualizado; }).sort().pop();
-  $('#gen').textContent = 'Datos de los terminales: ' + (ult ? new Date(ult).toLocaleString('es-PE') : '—') + ' · toca Actualizar para pedir datos nuevos'; VISTAS[actual](); }); }
+  $('#gen').textContent = 'Bots en ' + (d.cuentas || []).length + ' cuentas'; VISTAS[actual](); }); }
 cargar();
-// pedir datos a MetaTrader: se deja un pedido y se espera a que cada terminal responda (preguntan cada pocos minutos)
-function seguirPedido(p, t0) {
-  fetch('/api/estado').then(function (r) { return r.json(); }).then(function (e) {
-    var listos = 0, txt = e.cuentas.map(function (c) { var ok = c.actualizado && c.actualizado >= p; if (ok) listos++;
-      return (ok ? '✓ ' : '… ') + c.broker.split(' ')[0] + (c.real ? ' (real)' : ''); }).join('   ');
-    $('#avisoAct').style.display = 'block'; $('#avisoAct').textContent = 'Pedido enviado. ' + txt;
-    if (listos === e.cuentas.length || Date.now() - t0 > 8 * 60e3) {
-      $('#avisoAct').textContent = (listos === e.cuentas.length ? 'Listo: ' : 'Respondieron ' + listos + ' de ' + e.cuentas.length + ' (¿terminal apagado?): ') + txt;
-      $('#act').disabled = false; cargar(); setTimeout(function () { $('#avisoAct').style.display = 'none'; }, 15000);
-    } else setTimeout(function () { seguirPedido(p, t0); }, 15000);
-  }).catch(function () { setTimeout(function () { seguirPedido(p, t0); }, 15000); });
+// --- estado de los datos y actualizacion a pedido ---
+function mmss(seg) { seg = Math.max(0, Math.round(seg)); return Math.floor(seg / 60) + ':' + ('0' + seg % 60).slice(-2); }
+function corto(b) { return b.split(' ')[0]; }
+function hora(t) { return t ? new Date(t).toLocaleString('es-PE', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—'; }
+function pintarEstado(e, activo, t0) {
+  var p = e.pedido, listos = 0, partes = e.cuentas.map(function (c) {
+    var ok = p && c.actualizado && c.actualizado >= p; if (ok) listos++;
+    var tx = corto(c.broker) + (c.real ? ' (real)' : '');
+    if (activo) return (ok ? '✓ ' + tx + ' en ' + mmss((Date.parse(c.actualizado) - Date.parse(p)) / 1000) : '⏳ ' + tx);
+    return tx + ' ' + hora(c.actualizado);
+  });
+  var cab;
+  if (activo) cab = '<b>Actualizando… ' + mmss((Date.now() - t0) / 1000) + '</b> · ' + listos + ' de ' + e.cuentas.length + ' respondieron';
+  else cab = 'Último pedido: <b>' + hora(p) + '</b> (' + (e.origen === 'app' ? 'pedido tuyo' : e.origen || 'arranque de terminales') + ')';
+  $('#avisoAct').innerHTML = cab + '<br>' + partes.join(' · ');
+  return listos;
 }
-$('#act').onclick = function () { $('#act').disabled = true;
-  fetch('/api/pedir', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (x) { seguirPedido(x.pedido, Date.now()); })
-  .catch(function () { $('#act').disabled = false; }); };
+function verEstado() { fetch('/api/estado').then(function (r) { return r.json(); }).then(function (e) { pintarEstado(e, false); }); }
+verEstado();
+var tic = null;
+function seguirPedido(t0) {
+  fetch('/api/estado').then(function (r) { return r.json(); }).then(function (e) {
+    var listos = pintarEstado(e, true, t0);
+    if (listos === e.cuentas.length || Date.now() - t0 > 8 * 60e3) {
+      clearInterval(tic); $('#act').disabled = false; $('#act').textContent = '⟳ Actualizar';
+      var fin = listos === e.cuentas.length ? '<b>✓ Listo en ' + mmss((Date.now() - t0) / 1000) + '</b>' :
+        '<b>Respondieron ' + listos + ' de ' + e.cuentas.length + ' en 8 min</b> (¿terminal apagado o sin internet?)';
+      $('#avisoAct').innerHTML = fin + '<br>' + $('#avisoAct').innerHTML.split('<br>')[1]; cargar();
+      setTimeout(verEstado, 20000);
+    } else setTimeout(function () { seguirPedido(t0); }, 5000);
+  }).catch(function () { setTimeout(function () { seguirPedido(t0); }, 5000); });
+}
+$('#act').onclick = function () { $('#act').disabled = true; var t0 = Date.now(); $('#act').textContent = '⏳';
+  $('#avisoAct').innerHTML = '<b>Enviando pedido…</b>';
+  tic = setInterval(function () { $('#act').textContent = '⏳ ' + mmss((Date.now() - t0) / 1000); }, 1000);
+  fetch('/api/pedir', { method: 'POST' }).then(function (r) { return r.json(); }).then(function () { seguirPedido(t0); })
+  .catch(function () { clearInterval(tic); $('#act').disabled = false; $('#act').textContent = '⟳ Actualizar'; $('#avisoAct').textContent = 'No se pudo enviar el pedido (sin conexión).'; }); };
 var pedido; window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); pedido = e; $('#instalar').style.display = 'block'; });
 $('#instalar').onclick = function () { if (pedido) { pedido.prompt(); pedido = null; $('#instalar').style.display = 'none'; } };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');

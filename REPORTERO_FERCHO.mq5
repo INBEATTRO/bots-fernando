@@ -1,10 +1,10 @@
 //+------------------------------------------------------------------+
 //|                                             REPORTERO_FERCHO.mq5 |
-//|  v2 28-nov-2026 · Servicio de SOLO LECTURA. Envia a la web       |
+//|  v2.1 28-nov-2026 · Servicio de SOLO LECTURA. Envia a la web     |
 //|  bots-fernando (Cloudflare) balance, posiciones abiertas y        |
 //|  operaciones cerradas SOLO CUANDO SE PIDE desde la app (boton     |
-//|  Actualizar) o en el pedido automatico diario de las 23:40 Lima.  |
-//|  Cada N minutos solo pregunta "¿hay pedido?" (no escribe nada en  |
+//|  Actualizar) o en el barrido automatico diario de las 05:00 Lima. |
+//|  Cada 60 s solo pregunta "¿hay pedido?" (no escribe nada en      |
 //|  Cloudflare). No abre, no cierra ni modifica nada.                |
 //|  Requisitos: Herramientas > Opciones > Asesores Expertos >        |
 //|  "Permitir WebRequest para las URL" con la direccion de la web.   |
@@ -12,12 +12,12 @@
 //+------------------------------------------------------------------+
 #property service
 #property copyright "Fernando"
-#property version   "2.00"
+#property version   "2.10"
 
 input string InpUrl       = "https://bots-fernando.fernandocasas1995.workers.dev/api/ingest"; // Direccion de la web (/api/ingest)
 input string InpClave     = "";        // Clave de ingesta (la misma que CLAVE_INGESTA en Cloudflare)
 input string InpBroker    = "";        // Nombre corto del broker (vacio = el de la cuenta)
-input int    InpMinPregunta   = 2;         // Cada cuantos minutos pregunta si hay pedido
+input int    InpSegPregunta   = 60;        // Cada cuantos segundos pregunta si hay pedido
 input int    InpDiasPrimero = 120;     // Primer envio: dias de historial
 input int    InpDiasMargen   = 2;       // Envios siguientes: dias extra de margen (lo repetido no se vuelve a guardar)
 input double InpCapital   = 0.0;       // Capital inicial (0 = primer deposito del historial)
@@ -169,6 +169,6 @@ void OnStart()
               }
            }
         }
-      for(int s = 0; s < InpMinPregunta * 60 && !IsStopped(); s++) Sleep(1000);
+      for(int s = 0; s < MathMax(InpSegPregunta, 15) && !IsStopped(); s++) Sleep(1000);
      }
   }
