@@ -1,6 +1,8 @@
-// bots-fernando — tablero de los bots FERCHO de todos los brokers (v3.3, 29-nov-2026: bots activos por terminal)
+// bots-fernando — tablero de los bots FERCHO de todos los brokers (v3.5, 18-dic-2026: reporte diario de la FT-3 v2.2, vista Freno)
 // POST /api/ingest (cabecera X-Clave = secreto CLAVE_INGESTA): lo envia el servicio MQL5 de cada terminal
 // GET  /api/resumen : cuentas, ranking por motor y cuenta, activos, curvas y comparacion de la misma entrada entre brokers
+// GET  /api/historial : operaciones cerradas por dia (calendario y bitacora de cada bot y de cada motor)
+// GET  /api/salud : estado diario de la FT-3 v2.2 por cuenta (caida desde el pico, freno, riesgo, ¿es normal?)
 // GET  /            : tablero (instalable como app: /manifest.json + /sw.js)
 // Los numeros los calcula este codigo con reglas fijas; la IA (fase 3) solo redacta.
 
@@ -125,7 +127,7 @@ function stats(L, cfg, nc = 1) {
 async function datos(env) {
   const cuentas = (await env.DB.prepare('SELECT * FROM cuentas ORDER BY real DESC, broker').all()).results;
   const pos = (await env.DB.prepare(`SELECT cuenta, magic, posicion, MAX(simbolo) AS simbolo, MIN(CASE WHEN entrada=0 THEN tiempo END) AS t0,
-        MAX(CASE WHEN entrada>=1 THEN tiempo END) AS t1, MAX(CASE WHEN entrada=0 THEN tipo END) AS lado,
+        MAX(CASE WHEN entrada>=1 THEN tiempo END) AS t1, MAX(CASE WHEN entrada=0 THEN tipo END) AS lado, MAX(CASE WHEN entrada=0 THEN volumen END) AS vol,
         SUM(profit + swap + comision + fee) AS neto, MAX(entrada) AS cerrada
       FROM deals WHERE tipo IN (0,1) GROUP BY cuenta, magic, posicion`).all()).results;
   const abiertas = (await env.DB.prepare('SELECT cuenta, magic, COUNT(*) AS n, SUM(profit + swap) AS flot, MAX(simbolo) AS simbolo FROM posiciones GROUP BY cuenta, magic').all()).results;
@@ -241,6 +243,38 @@ async function botsActivos(env, catalogo) {
   return { terminales: terms, bots };
 }
 
+// v3.4 (12-dic-2026): historial dia a dia de cada bot y de cada motor (calendario y bitacora).
+// No cambia la base de datos: se arma con las operaciones cerradas que ya llegan (tabla deals).
+// El motor de cada operacion sale de su numero magico (catalogo MOTORES o tabla bots).
+// El dia de cada operacion es el de su CIERRE en la hora del servidor de referencia (la misma que usa Comparar),
+// asi una misma operacion cae el mismo dia en todos los brokers.
+async function historial(env) {
+  const base = await datos(env);
+  const R = calcular(base);
+  const simb = {}; for (const p of base.pos) if (p.simbolo) simb[p.magic] = p.simbolo;
+  const meta = m => {
+    const b = base.bots[m];
+    if (b) return [b.bot, b.motor || '', b.activo || simb[m] || ''];
+    return MOTORES[m] || ['Bot ' + m, '', simb[m] || '?'];
+  };
+  const idx = {}; R.cuentas.forEach((c, i) => { idx[c.cuenta] = i; });
+  const iso = t => new Date(t).toISOString().slice(0, 16).replace('T', ' ');
+  const ops = [], motores = {};
+  for (const p of base.pos) {
+    if (!(p.magic > 0) || !(p.cerrada >= 1) || !p.t1 || !(p.cuenta in idx)) continue;
+    const h = (R.desfase[p.cuenta] || 0) * 3600e3, c1 = iso(ms(p.t1) + h);
+    motores[p.magic] ||= meta(p.magic);
+    // [cuenta (indice), magic, dia, hora apertura, hora cierre, lado (0 compra / 1 venta), neto $, lotes, simbolo]
+    ops.push([idx[p.cuenta], p.magic, c1.slice(0, 10), p.t0 ? iso(ms(p.t0) + h) : null, c1, p.lado, r2(p.neto), p.vol ?? null, p.simbolo || '']);
+  }
+  ops.sort((a, b) => a[4] < b[4] ? -1 : a[4] > b[4] ? 1 : 0);
+  // bots puestos ahora en los graficos (por codigo, p. ej. FT-3) en cada cuenta
+  const A = await botsActivos(env, base.bots), instalados = {};
+  for (const b of A.bots) if (b.codigo && b.estado === 'activo') (instalados[b.codigo] ||= []).includes(b.cuenta) || instalados[b.codigo].push(b.cuenta);
+  return { generado: new Date().toISOString(), referencia_hora: R.referencia_hora,
+    cuentas: R.cuentas.map(c => ({ cuenta: c.cuenta, nombre: c.nombre, real: c.real })), motores, instalados, ops };
+}
+
 async function resumen(env) {
   const base = await datos(env);
   const R = calcular(base);
@@ -264,6 +298,121 @@ async function fotoDiaria(env) {
   return { fecha, filas: st.length };
 }
 
+const ESPERADO_V22 = {"fuente":"v2.2 E1 nuevo + E3, freno por pico, 1 % = 100 USD, costos; Pepperstone US100 M1 2017-09 a 2026-12-11; Monte Carlo 3.000 caminos por celda, bloques de 5 días hábiles","riesgo_base":100,"piso":9000,"umbral_colchon":9150,"caida_pct":{"50":284,"75":445,"90":558,"95":621,"97.5":699,"99":839},"veces_por_anio":{"100":3.23,"200":2.39,"300":1.56,"400":0.83,"500":0.42,"700":0.31,"900":0.1},"dias_pos":{"total":42.2,"p10_30d":26.7,"p50_30d":42.9,"p90_30d":57.1},"semana_R":{"media":0.1,"p10":-1.13,"p50":-0.0,"p90":1.33,"pos":49.5},"prob_toca":{"saldos":[9150,9200,9250,9300,9350,9400,9450,9500,9550,9600,9650,9700,9750,9800,9850,9900,9950,10000,10050,10100,10150,10200,10250,10300,10350,10400,10450,10500,10550],"caidas":[0,50,100,150,200,300,400,600],"d30":[[94.5,94.2,93.6,94.8,94.1,93.2,90.8,89.8],[78.5,77.6,77.5,76.6,78.3,70.6,66.1,65.2],[64.5,64.5,64.3,64.2,59.2,44.5,42.8,42.1],[54.6,53.6,54.4,49.0,39.6,27.5,27.7,25.6],[43.6,41.9,38.8,33.1,24.5,15.1,15.0,14.2],[34.0,32.7,26.3,20.1,13.0,8.7,7.3,8.3],[26.2,23.2,14.3,11.3,6.4,4.2,3.7,4.3],[17.2,14.1,7.9,5.6,3.1,1.8,1.5,1.6],[11.3,8.0,4.1,2.5,1.3,0.6,0.7,0.5],[5.9,4.3,2.2,1.0,0.6,0.2,0.2,0.3],[3.2,1.9,1.1,0.5,0.3,0.1,0.1,0.1],[1.6,1.3,0.2,0.1,0.1,0.0,0.0,0.0],[0.7,0.4,0.2,0.1,0.0,0.0,0.0,0.0],[0.2,0.1,0.0,0.0,0.0,0.0,0.0,0.0],[0.1,0.3,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.1,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]],"d90":[[96.5,96.0,96.0,96.6,95.8,96.3,95.0,92.8],[85.2,85.7,84.5,85.1,86.1,83.4,79.9,76.1],[75.2,75.3,74.4,75.9,76.0,69.4,63.5,59.3],[68.1,67.2,68.2,66.2,63.6,56.1,48.8,44.3],[58.9,58.4,57.5,57.9,52.6,41.8,36.5,33.5],[50.9,50.2,50.7,47.8,40.6,31.0,26.5,26.2],[43.9,44.3,37.6,36.5,29.3,22.9,18.6,19.7],[34.9,34.1,28.9,27.3,22.5,14.9,13.7,13.9],[28.4,26.3,23.6,18.3,15.3,10.7,9.8,8.9],[23.1,19.9,16.4,12.7,10.0,7.3,6.3,5.7],[16.4,14.3,11.0,9.8,6.9,4.7,4.3,4.3],[12.1,11.3,7.4,6.1,3.7,3.2,2.6,3.0],[7.0,6.8,4.8,3.5,3.1,2.5,1.6,1.8],[5.7,4.3,3.1,2.6,1.7,1.1,1.0,1.2],[3.7,2.9,1.8,1.2,0.9,1.0,0.7,0.7],[2.5,1.9,1.3,0.8,0.7,0.4,0.3,0.4],[1.2,1.5,0.6,0.6,0.6,0.2,0.1,0.3],[0.8,0.6,0.2,0.5,0.2,0.2,0.2,0.1],[0.4,0.4,0.2,0.2,0.1,0.1,0.0,0.0],[0.3,0.2,0.2,0.0,0.0,0.0,0.1,0.0],[0.1,0.2,0.1,0.0,0.0,0.0,0.1,0.0],[0.2,0.1,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]],"d365":[[97.5,97.2,97.1,97.6,96.8,97.5,96.9,95.2],[88.8,89.2,88.8,89.1,89.9,88.3,88.2,83.8],[81.6,80.8,80.3,81.3,82.3,79.2,76.4,73.5],[75.9,74.9,76.6,74.2,74.1,72.3,68.2,60.6],[68.9,68.4,66.9,68.9,66.8,63.7,58.6,52.0],[62.3,62.0,62.8,62.7,60.1,54.5,49.9,44.7],[56.9,58.0,54.6,54.6,51.7,48.1,43.3,38.0],[49.8,49.9,48.0,48.3,46.3,40.3,35.6,31.4],[44.4,44.1,43.8,41.5,37.8,34.2,30.4,25.2],[40.0,38.1,37.5,34.2,33.7,28.8,26.1,20.3],[35.1,33.8,30.7,30.8,27.0,23.0,19.9,16.6],[29.9,30.0,27.2,24.2,22.7,19.7,17.3,14.6],[23.8,24.1,21.8,20.8,18.7,16.6,13.9,10.4],[20.0,20.0,18.6,17.1,15.0,13.2,10.2,10.7],[17.3,15.8,14.7,14.0,12.1,9.9,9.1,7.2],[14.3,14.0,12.7,10.6,10.3,8.7,7.4,5.9],[11.1,10.7,9.9,9.1,7.8,6.3,5.7,5.9],[10.2,8.5,8.3,7.5,6.8,5.6,5.0,3.5],[8.0,7.0,6.9,5.6,5.6,4.8,3.9,3.0],[5.6,6.3,4.5,5.1,3.9,3.3,3.4,2.4],[5.4,5.1,3.6,2.7,3.3,2.9,2.2,2.1],[3.9,3.5,3.4,3.4,2.5,2.1,1.9,1.6],[2.7,2.8,2.3,2.1,2.1,1.4,1.3,1.1],[2.8,2.0,2.1,1.8,1.4,1.3,1.2,0.9],[1.6,1.8,1.6,1.1,1.2,0.8,0.7,0.9],[1.5,1.0,1.0,1.1,0.9,0.8,0.8,0.4],[0.8,0.8,1.0,0.9,0.6,0.5,0.4,0.6],[1.2,0.6,0.5,0.5,0.5,0.2,0.3,0.2],[0.5,0.8,0.6,0.5,0.4,0.4,0.4,0.3]]}};
+// --- v3.5 (propuesta 18-dic-2026): reporte diario de la FT-3 v2.2 ("¿esto es normal?") ---
+// Mide cada cuenta con las mismas reglas del EA v2.2: riesgo = min(100 x factor, (saldo - piso) / 6);
+// factor 100 % / 50 % / 25 % cuando la caída desde el pico es < 100 / < 200 / >= 200 USD; vuelve a 100 % solo con pico nuevo.
+// Lo esperado (percentiles, días positivos, probabilidades) viene de la simulación 2017-2026 con costos (ESPERADO_V22).
+const FT3 = { 11022026: 'E1', 11022027: 'E2', 11022028: 'E3' };
+const BASE_R = 100;
+
+function interp(xs, ys, x) {               // interpolación lineal con tope en los extremos
+  if (x <= xs[0]) return ys[0];
+  for (let i = 1; i < xs.length; i++) if (x <= xs[i]) return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
+  return ys[ys.length - 1];
+}
+function bilineal(xs, ys, M, x, y) {       // M[i][j]: fila = saldo xs[i], columna = caída ys[j]
+  const fila = M.map(r => interp(ys, r, y));
+  return interp(xs, fila, x);
+}
+function percentilCaida(c) {               // en qué percentil de los días simulados está esta caída
+  const P = ESPERADO_V22.caida_pct, ps = Object.keys(P).map(Number).sort((a, b) => a - b);
+  const xs = [0, ...ps.map(p => P[String(p)])], ys = [0, ...ps];
+  return c >= xs[xs.length - 1] ? 99.5 : interp(xs, ys, c);
+}
+function vecesAnio(c) {
+  const V = ESPERADO_V22.veces_por_anio, xs = Object.keys(V).map(Number).sort((a, b) => a - b);
+  return c < xs[0] ? null : interp(xs, xs.map(x => V[String(x)]), c);
+}
+const diaDe = t => (t || '').slice(0, 10);
+function lunesDe(d) { const x = new Date(d + 'T12:00:00Z'); const w = (x.getUTCDay() + 6) % 7; return new Date(x - w * 86400e3).toISOString().slice(0, 10); }
+
+async function configV22(env, c) {          // por cuenta en la tabla estado, clave 'v22:<cuenta>' = {"desde":"AAAA-MM-DD","solo":true,"capital":10000,"piso":9000}
+  let cfg = {};
+  try { const r = await env.DB.prepare("SELECT valor FROM estado WHERE clave = ?1").bind('v22:' + c.cuenta).first(); if (r) cfg = JSON.parse(r.valor); } catch (e) { }
+  const solo = cfg.solo ?? !c.real;          // FTMO: saldo de la cuenta; demos con otros bots: saldo propio del bot desde 'desde'
+  const capital = cfg.capital ?? 10000;
+  return { desde: cfg.desde || '2026-12-18', solo, capital, piso: cfg.piso ?? (solo ? capital - 1000 : 9000), configurada: !!cfg.desde };
+}
+
+async function saludCuenta(env, c, hoy) {
+  const cfg = await configV22(env, c);
+  const D = (await env.DB.prepare(`SELECT tiempo, magic, entrada, profit + swap + comision + fee AS neto FROM deals
+      WHERE cuenta = ?1 AND tiempo >= ?2 ORDER BY tiempo`).bind(c.cuenta, cfg.desde).all()).results;
+  const ft3 = D.filter(x => FT3[x.magic]);
+  const totalCta = D.reduce((a, x) => a + x.neto, 0), totalBot = ft3.reduce((a, x) => a + x.neto, 0);
+  const inicio = cfg.solo ? cfg.capital : c.balance - totalCta;
+  const saldo = cfg.solo ? cfg.capital + totalBot : c.balance;
+  // saldo al cierre de cada día y pico (el EA mide el pico en cada cierre; aquí, cierre a cierre)
+  let s = inicio, pico = inicio; const curva = [], diasOps = {};
+  for (const x of (cfg.solo ? ft3 : D)) {
+    s += x.neto; pico = Math.max(pico, s);
+    const d = diaDe(x.tiempo), u = curva[curva.length - 1];
+    if (u && u.dia === d) { u.saldo = s; u.pico = pico; } else curva.push({ dia: d, saldo: s, pico });
+  }
+  for (const x of ft3) if (x.entrada >= 1) { const d = diaDe(x.tiempo); diasOps[d] = (diasOps[d] || 0) + x.neto; }
+  const caida = Math.max(0, pico - saldo);
+  const factor = caida < 100 ? 1 : caida < 200 ? 0.5 : 0.25;
+  const colchon = (saldo - cfg.piso) / 6;
+  const riesgo = Math.max(0, Math.min(BASE_R * factor, colchon));
+  // R en unidades de 100 USD (el 1 % obligatorio), por motor
+  const lunes = lunesDe(hoy), motores = {};
+  let rDia = 0, rSem = 0, rTot = 0;
+  for (const x of ft3) {
+    const m = FT3[x.magic], r = x.neto / BASE_R, d = diaDe(x.tiempo);
+    const M = motores[m] = motores[m] || { dia: 0, semana: 0, total: 0, ops: 0 };
+    M.total += r; rTot += r; if (x.entrada >= 1) M.ops++;
+    if (d >= lunes) { M.semana += r; rSem += r; }
+    if (d === hoy) { M.dia += r; rDia += r; }
+  }
+  for (const m in motores) for (const k of ['dia', 'semana', 'total']) motores[m][k] = r2(motores[m][k]);
+  // días positivos de los últimos 30 días corridos (solo días con cierres de la FT-3)
+  const hace30 = new Date(Date.parse(hoy + 'T12:00:00Z') - 30 * 86400e3).toISOString().slice(0, 10);
+  const d30 = Object.entries(diasOps).filter(([d]) => d > hace30);
+  const pos30 = d30.length ? Math.round(d30.filter(([, v]) => v > 0).length / d30.length * 100) : null;
+  // ¿es normal? y probabilidad de quedar casi sin margen (saldo <= piso + 150: riesgo bajo 25 USD)
+  const P = ESPERADO_V22.prob_toca, rel = saldo - (cfg.piso - 9000);
+  const prob = rel <= 9150 ? { d30: 100, d90: 100, d365: 100 } :
+    { d30: r2(bilineal(P.saldos, P.caidas, P.d30, rel, caida)), d90: r2(bilineal(P.saldos, P.caidas, P.d90, rel, caida)), d365: r2(bilineal(P.saldos, P.caidas, P.d365, rel, caida)) };
+  const pct = Math.round(percentilCaida(caida) * 10) / 10, veces = vecesAnio(caida);
+  const lectura = caida < 1 ? 'en pico' : pct < 75 ? 'normal' : pct < 95 ? 'alta pero esperable' : 'fuera de lo normal';
+  const flot = (await env.DB.prepare('SELECT COUNT(*) AS n, SUM(profit + swap) AS f FROM posiciones WHERE cuenta = ?1 AND magic IN (11022026,11022027,11022028)').bind(c.cuenta).first()) || {};
+  const alertas = [];
+  if (pct >= 95) alertas.push(`Caída de ${Math.round(caida)} USD: más que el 95 % de los días simulados`);
+  if (factor === 0.25) alertas.push('Riesgo al 25 %: vuelve al 100 % solo con un pico nuevo');
+  if (saldo - cfg.piso <= 150) alertas.push(`Saldo a ${Math.round(saldo - cfg.piso)} USD del piso: manda el colchón y el riesgo baja de 25 USD`);
+  if (pos30 !== null && d30.length >= 8 && pos30 < ESPERADO_V22.dias_pos.p10_30d) alertas.push(`Días positivos en 30 días: ${pos30} % (lo normal es ${ESPERADO_V22.dias_pos.p50_30d} %)`);
+  if (cfg.solo && c.equidad - c.balance < -2 * BASE_R) alertas.push('La equidad de la cuenta está más de 200 USD bajo el balance');
+  return {
+    cuenta: c.cuenta, broker: corto(c.broker), real: !!c.real, config: cfg, fecha: hoy,
+    saldo: r2(saldo), pico: r2(pico), caida: r2(caida), caida_pct_capital: r2(caida / 100), factor, riesgo: r2(riesgo), margen_piso: r2(saldo - cfg.piso),
+    R: { dia: r2(rDia), semana: r2(rSem), total: r2(rTot) }, motores,
+    dias_pos_30: pos30, dias_con_ops_30: d30.length, esperado_dias_pos: ESPERADO_V22.dias_pos,
+    percentil_caida: pct, veces_por_anio: veces === null ? null : r2(veces), lectura, prob_sin_margen: prob,
+    abiertas: flot.n || 0, flotante: r2(flot.f || 0), equidad: c.equidad, alertas, curva: curva.slice(-60),
+  };
+}
+
+async function salud(env) {
+  const cuentas = (await env.DB.prepare('SELECT * FROM cuentas ORDER BY real DESC, broker').all()).results;
+  const hoy = new Date(Date.now() + 2 * 3600e3).toISOString().slice(0, 10);   // fecha del servidor del bróker (UTC+2)
+  const out = [];
+  for (const c of cuentas) {
+    const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM deals WHERE cuenta = ?1 AND magic IN (11022026,11022027,11022028)').bind(c.cuenta).first();
+    if (n && n.n) out.push(await saludCuenta(env, c, hoy));
+  }
+  return { generado: new Date().toISOString(), esperado: { fuente: ESPERADO_V22.fuente, caida_pct: ESPERADO_V22.caida_pct, dias_pos: ESPERADO_V22.dias_pos, semana_R: ESPERADO_V22.semana_R }, cuentas: out };
+}
+
+async function guardarSalud(env, fecha) {   // una fila por cuenta y día (Cron 05:15 Lima, junto a la foto)
+  const S = await salud(env);
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS salud (fecha TEXT, cuenta TEXT, datos TEXT, PRIMARY KEY (fecha, cuenta))').run();
+  const st = S.cuentas.map(x => { const { curva, ...resto } = x;
+    return env.DB.prepare('INSERT OR REPLACE INTO salud (fecha, cuenta, datos) VALUES (?1,?2,?3)').bind(fecha, x.cuenta, JSON.stringify(resto)); });
+  if (st.length) await env.DB.batch(st);
+  return st.length;
+}
+
 const MANIFEST = JSON.stringify({ name: 'Bots FERCHO', short_name: 'FERCHO', start_url: '/', display: 'standalone',
   background_color: '#0e1016', theme_color: '#0e1016', lang: 'es',
   icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' }] });
@@ -280,6 +429,8 @@ export default {
     try {
       if (u.pathname === '/api/ingest' && req.method === 'POST') return await ingest(req, env);
       if (u.pathname === '/api/resumen') return json(await resumen(env));
+      if (u.pathname === '/api/historial') return json(await historial(env));
+      if (u.pathname === '/api/salud') return json(await salud(env));
       if (u.pathname === '/api/foto' && req.method === 'POST') {
         if (!env.CLAVE_INGESTA || req.headers.get('X-Clave') !== env.CLAVE_INGESTA) return json({ ok: false, error: 'clave' }, 401);
         return json(await fotoDiaria(env));
@@ -300,7 +451,7 @@ export default {
   async scheduled(evento, env, ctx) {
     // 10:00 UTC (05:00 Lima): barrido diario, pide datos a los terminales; 10:15 UTC (05:15 Lima): foto del dia (diagnostico)
     if (evento.cron === '0 10 * * *') ctx.waitUntil(pedir(env, 'barrido 5:00'));
-    else ctx.waitUntil(fotoDiaria(env));
+    else ctx.waitUntil(fotoDiaria(env).then(r => guardarSalud(env, r.fecha)));
   },
 };
 
@@ -347,6 +498,14 @@ nav button b{font-size:18px;line-height:1}nav button.on{color:var(--a)}
 #modal .in{max-width:900px;margin:auto;background:var(--f);border:1px solid var(--b);border-radius:16px;padding:14px}
 #modal .x{float:right;background:var(--p2);color:var(--t);border:0;border-radius:8px;padding:6px 10px}
 table.d{width:100%;border-collapse:collapse;font-size:13px}table.d td,table.d th{padding:6px;border-bottom:1px solid var(--b);text-align:left}
+.mesnav{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}.mesnav button{background:var(--p2);color:var(--t);border:1px solid var(--b);border-radius:8px;padding:4px 14px;font-size:18px}.mesnav button:disabled{opacity:.3}
+.cal{display:grid;grid-template-columns:repeat(7,1fr) 1.15fr;gap:4px}.cw{font-size:11px;color:var(--s);text-align:center}
+.cd{min-width:0;overflow:hidden;white-space:nowrap;min-height:58px;border-radius:8px;background:var(--p2);padding:4px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:12px;cursor:default}
+.cd[data-d]{cursor:pointer;color:#06101f}.cd .n{font-size:10px;align-self:flex-start;opacity:.75}.cd b{font-size:13px}.cd .o{font-size:10px;opacity:.8}
+.cd.vac{background:none}.cd.cs{background:var(--p);border:1px solid var(--b)}
+.tira{display:flex;gap:2px}.tira i{width:10px;height:14px;border-radius:2px;display:block}
+tr.hb,tr.hm,tr.hd{cursor:pointer}tr.hb.sel td{background:var(--p2)}
+@media (max-width:520px){.cd{min-height:50px;padding:2px}.cd b{font-size:11px}.cd .o{display:none}}
 </style></head><body>
 <header><div><h1>Bots FERCHO</h1><div class="s" id="gen">cargando…</div></div><div style="display:flex;gap:6px"><button id="instalar">Instalar app</button><button id="act">⟳ Actualizar</button></div></header>
 <div id="avisoAct" class="s" style="padding:0 16px 8px;line-height:1.6"></div>
@@ -382,10 +541,19 @@ table.d{width:100%;border-collapse:collapse;font-size:13px}table.d td,table.d th
  <h2>Evolución del PF de cada motor (demo)</h2><div class="box"><canvas id="g-diario" height="240"></canvas></div>
  <div class="box" style="margin-top:10px;overflow-x:auto" id="tabla-diario"></div>
 </section>
+<section class="vista" id="v-freno">
+ <h2>FT-3 v2.2: ¿esto es normal?</h2><div class="s" id="fr-ref" style="margin-bottom:8px"></div><div id="fr-ctas"></div>
+ <div class="leyenda" id="fr-ley"></div>
+</section>
+<section class="vista" id="v-historial">
+ <h2>Historial día a día</h2><div class="chips" id="h-amb"></div><div class="chips" id="h-cta"></div>
+ <div class="s" id="h-ref" style="margin-bottom:8px"></div><div class="box" id="h-bots" style="overflow-x:auto"></div>
+ <div id="h-det"></div>
+</section>
 </main>
 <div id="modal"><div class="in" id="modal-in"></div></div>
 <nav><button data-v="inicio" class="on"><b>⌂</b>Inicio</button><button data-v="real"><b>▲</b>A real</button><button data-v="ranking"><b>☰</b>Ranking</button>
-<button data-v="comparar"><b>⇄</b>Comparar</button><button data-v="diario"><b>▦</b>Diario</button></nav>
+<button data-v="comparar"><b>⇄</b>Comparar</button><button data-v="historial"><b>▤</b>Historial</button><button data-v="freno"><b>◉</b>Freno</button><button data-v="diario"><b>▦</b>Diario</button></nav>
 <script>
 var D, G = {}, fC = '', fA = '', fM = '', fT = 'demo', fTop = 'demo', fAmb = 'demo';
 var COL = ['#6aa6ff', '#f0a35d', '#3ecf8e', '#c77dff', '#f05d5e', '#4dd0e1', '#ffd166'];
@@ -566,12 +734,178 @@ function diario() {
     Object.keys(porM).filter(function (m) { return porM[m][ult]; }).map(function (m) { var x = porM[m][ult];
       return '<tr><td>' + (nombres[m] || m) + '</td><td>' + x.ops + '</td><td>' + x.faltan + '</td><td>' + f(x.pf, 2) + '</td><td>' + f(x.acierto) + ' %</td><td class="' + cls(x.neto) + '">' + sg(x.neto) + '</td><td>' + tagEstado(x.estado) + '</td></tr>'; }).join('') + '</table>' : '';
 }
-var VISTAS = { inicio: inicio, real: camino, ranking: ranking, comparar: comparar, diario: diario }, actual = 'inicio';
+// --- v3.5 freno: reporte diario de la FT-3 v2.2 por cuenta ---
+var SAL = null;
+function freno() {
+  if (!SAL) { $('#fr-ctas').innerHTML = '<div class="s">cargando…</div>'; fetch('/api/salud').then(function (r) { return r.json(); }).then(function (d) { SAL = d; freno(); }); return; }
+  var E = SAL.esperado;
+  $('#fr-ref').textContent = 'Comparado con la simulación 2017-2026 de la v2.2 con costos. La mitad de los días la cuenta está a ' + f(E.caida_pct['50']) + ' USD o más de su pico; solo 1 de cada 20 días pasa de ' + f(E.caida_pct['95']) + ' USD.';
+  $('#fr-ctas').innerHTML = SAL.cuentas.map(function (c, i) {
+    var col = c.lectura === 'fuera de lo normal' ? 'r' : c.lectura === 'alta pero esperable' ? 'n' : 'v';
+    var mot = ['E1', 'E2', 'E3'].filter(function (m) { return c.motores[m]; }).map(function (m) { var x = c.motores[m];
+      return '<tr><td>' + m + '</td><td class="' + cls(x.dia) + '">' + sg(x.dia, 2) + '</td><td class="' + cls(x.semana) + '">' + sg(x.semana, 2) + '</td><td class="' + cls(x.total) + '">' + sg(x.total, 2) + '</td><td>' + x.ops + '</td></tr>'; }).join('');
+    var dp = c.dias_con_ops_30 >= 5 ? f(c.dias_pos_30) + ' %' : 'pocos días';
+    return '<div class="bot" style="cursor:default"><div class="cab"><div><div class="nom">' + c.broker + (c.real ? ' <span class="tag real">real</span>' : ' <span class="tag">demo</span>') + '</div>' +
+      '<div class="s">Desde ' + c.config.desde + (c.config.configurada ? '' : ' (por defecto)') + (c.config.solo ? ' · saldo propio del bot' : ' · saldo de la cuenta') + '</div></div>' +
+      '<div style="text-align:right"><b class="' + col + '">' + c.lectura + '</b><div class="s">' + (c.caida > 0 ? 'percentil ' + f(c.percentil_caida) : '') + '</div></div></div>' +
+      '<div class="kpis" style="margin-top:8px">' +
+      '<div class="kpi"><div>Caída desde el pico</div><b class="' + (c.caida > 0 ? 'r' : '') + '">' + f(c.caida) + ' USD</b><div>' + (c.veces_por_anio ? 'pasa ~' + f(c.veces_por_anio, 1) + ' veces al año' : '') + '</div></div>' +
+      '<div class="kpi"><div>Freno</div><b>' + f(c.factor * 100) + ' %</b><div>riesgo por operación ' + f(c.riesgo) + ' USD</div></div>' +
+      '<div class="kpi"><div>Margen hasta el piso</div><b>' + f(c.margen_piso) + ' USD</b><div>saldo ' + f(c.saldo) + '</div></div>' +
+      '<div class="kpi"><div>R hoy · semana · total</div><b>' + sg(c.R.dia, 2) + ' · ' + sg(c.R.semana, 2) + ' · ' + sg(c.R.total, 2) + '</b><div>1 R = 100 USD</div></div>' +
+      '<div class="kpi"><div>Días positivos (30 días)</div><b>' + dp + '</b><div>lo normal ' + f(c.esperado_dias_pos.p50_30d) + ' % (' + f(c.esperado_dias_pos.p10_30d) + '-' + f(c.esperado_dias_pos.p90_30d) + ')</div></div>' +
+      '<div class="kpi"><div>Quedar a 150 USD del piso</div><b>' + f(c.prob_sin_margen.d30) + ' %</b><div>en 30 días · ' + f(c.prob_sin_margen.d90) + ' % en 90 · ' + f(c.prob_sin_margen.d365) + ' % en un año</div></div></div>' +
+      (mot ? '<table class="d" style="margin-top:8px"><tr><th>Motor</th><th>Hoy R</th><th>Semana R</th><th>Total R</th><th>Ops</th></tr>' + mot + '</table>' : '') +
+      (c.abiertas ? '<div class="s" style="margin-top:6px">' + c.abiertas + ' abiertas, flotante ' + sg(c.flotante, 2) + ' USD</div>' : '') +
+      (c.alertas.length ? '<div style="margin-top:8px">' + c.alertas.map(function (a) { return '<div class="r">⚠ ' + a + '</div>'; }).join('') + '</div>' : '') +
+      (c.curva.length > 1 ? '<div class="cv" style="height:160px;margin-top:8px"><canvas id="fr-g' + i + '"></canvas></div>' : '') + '</div>';
+  }).join('') || '<div class="s">Ninguna cuenta tiene operaciones de la FT-3 todavía.</div>';
+  SAL.cuentas.forEach(function (c, i) { if (c.curva.length > 1) grafico('fr-g' + i, { type: 'line', data: { labels: c.curva.map(function (u) { return u.dia.slice(5); }),
+    datasets: [{ label: 'saldo', data: c.curva.map(function (u) { return u.saldo; }), borderColor: COL[0], pointRadius: 2, tension: .2 },
+      { label: 'pico', data: c.curva.map(function (u) { return u.pico; }), borderColor: '#8b93a7', borderDash: [4, 4], pointRadius: 0 }] }, options: { maintainAspectRatio: false, plugins: { legend: { display: false } } } }); });
+  $('#fr-ley').innerHTML = 'Freno: riesgo 100 % mientras la caída desde el pico es menor a 100 USD, 50 % hasta 200 y 25 % desde 200; vuelve al 100 % solo con un pico nuevo. ' +
+    'Riesgo por operación = el menor entre 100 USD × freno y (saldo − piso) ÷ 6. El pico se mide desde la fecha de instalación de la v2.2 en cada cuenta.';
+}
+// --- v3.4 historial: calendario y bitacora dia a dia por bot y por motor ---
+var H = null, hAmb = 'demo', hCta = '', hBot = '', hMot = '', hMes = '';
+var MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+function historial() {
+  if (!H) { $('#h-bots').innerHTML = '<div class="s">Cargando historial…</div>';
+    fetch('/api/historial').then(function (r) { return r.json(); }).then(function (d) { H = d; prepH(); historial(); }); return; }
+  var cts = H.cuentas.filter(function (c) { return hAmb === '' || (hAmb === 'real') === !!c.real; });
+  if (hCta && !cts.some(function (c) { return c.cuenta === hCta; })) hCta = '';
+  chips('#h-amb', [['demo', 'Demo'], ['real', 'Real'], ['', 'Todas']], hAmb, function (k) { hAmb = k; historial(); });
+  chips('#h-cta', [['', 'Todas las cuentas']].concat(cts.map(function (c) { return [c.cuenta, c.nombre + (c.real ? ' (real)' : '')]; })), hCta, function (k) { hCta = k; historial(); });
+  var O = opsH(null, null);
+  var bots = H.bots.filter(function (b) { return O.some(function (o) { return o.bot === b.codigo; }); });
+  if (!bots.some(function (b) { return b.codigo === hBot; })) { hBot = bots.length ? bots[0].codigo : ''; hMot = ''; hMes = ''; }
+  $('#h-ref').textContent = 'Cada operación cuenta el día en que cerró, en la hora del servidor de ' + (H.referencia_hora || '—') + '. Toca un bot para ver su calendario; toca un día para ver sus operaciones.';
+  var mesAct = (O.length ? O[O.length - 1].dia : new Date().toISOString()).slice(0, 7);
+  $('#h-bots').innerHTML = bots.length ? '<table class="d"><tr><th>Bot</th><th>Días</th><th>Verdes</th><th>Este mes $</th><th>Total $</th><th>Últimos 10 días</th></tr>' +
+    bots.map(function (b) { var L = O.filter(function (o) { return o.bot === b.codigo; }), D1 = porDia(L), dias = Object.keys(D1).sort();
+      var ver = dias.filter(function (d) { return D1[d].neto > 0; }).length, mes = L.filter(function (o) { return o.dia.slice(0, 7) === mesAct; }).reduce(function (a, o) { return a + o.neto; }, 0);
+      var tot = L.reduce(function (a, o) { return a + o.neto; }, 0);
+      return '<tr class="hb' + (b.codigo === hBot ? ' sel' : '') + '" data-b="' + b.codigo + '"><td><b>' + b.codigo + '</b> <span class="s">' + b.activo + '</span>' + (b.instalado ? '' : ' <span class="tag">retirado</span>') + '</td>' +
+        '<td>' + dias.length + '</td><td>' + (dias.length ? f(ver / dias.length * 100) + ' %' : '-') + '</td><td class="' + cls(mes) + '">' + sg(mes) + '</td><td class="' + cls(tot) + '"><b>' + sg(tot) + '</b></td>' +
+        '<td><div class="tira">' + dias.slice(-10).map(function (d) { return '<i title="' + d + ': ' + sg(D1[d].neto) + ' $" style="background:' + colorDia(D1[d].neto, 0) + '"></i>'; }).join('') + '</div></td></tr>';
+    }).join('') + '</table>' : '<div class="s">Sin operaciones cerradas con este filtro.</div>';
+  document.querySelectorAll('#h-bots tr.hb').forEach(function (el) { el.onclick = function () { hBot = el.dataset.b; hMot = ''; hMes = ''; historial(); }; });
+  detalleBot();
+}
+function prepH() {
+  var porBot = {};
+  Object.keys(H.motores).forEach(function (m) { var x = H.motores[m]; (porBot[x[0]] = porBot[x[0]] || []).push(+m); });
+  H.bots = Object.keys(porBot).map(function (k) {
+    var ms_ = porBot[k].sort(), act = [...new Set(ms_.map(function (m) { return H.motores[m][2]; }))], nom_ = {};
+    var unicos = new Set(ms_.map(function (m) { return H.motores[m][1]; })).size === ms_.length;
+    ms_.forEach(function (m) { var x = H.motores[m]; nom_[m] = unicos ? (x[1] || 'único') : (x[2] || x[1] || String(m)); });
+    return { codigo: k, magics: ms_, activo: act.length === 1 ? act[0] : act.join(', '), nombres: nom_, instalado: !!(H.instalados || {})[k] };
+  }).sort(function (a, b) { return (b.instalado - a.instalado) || a.codigo.localeCompare(b.codigo); });
+  H.O = H.ops.map(function (o) { var m = H.motores[o[1]], c = H.cuentas[o[0]];
+    return { cuenta: c.cuenta, real: c.real, magic: o[1], bot: m[0], dia: o[2], t0: o[3], t1: o[4], lado: o[5], neto: o[6], vol: o[7], simbolo: o[8] }; });
+}
+function opsH(bot, magic) {
+  return H.O.filter(function (o) { return (hAmb === '' || (hAmb === 'real') === !!o.real) && (!hCta || o.cuenta === hCta) && (!bot || o.bot === bot) && (!magic || o.magic === magic); });
+}
+function porDia(L) { var D2 = {}; L.forEach(function (o) { var x = D2[o.dia] = D2[o.dia] || { neto: 0, ops: 0, gan: 0, mot: {}, L: [] };
+  x.neto += o.neto; x.ops++; if (o.neto > 0) x.gan++; x.mot[o.magic] = (x.mot[o.magic] || 0) + o.neto; x.L.push(o); }); return D2; }
+function colorDia(v, ref) { if (!v) return 'var(--p2)'; var a = ref ? Math.max(.25, Math.min(1, Math.abs(v) / ref)) : 1;
+  return v > 0 ? 'rgba(62,207,142,' + a + ')' : 'rgba(240,93,94,' + a + ')'; }
+function botSel() { return H.bots.find(function (b) { return b.codigo === hBot; }); }
+function detalleBot() {
+  var b = botSel(); if (!b) { $('#h-det').innerHTML = ''; return; }
+  var L = opsH(b.codigo, hMot ? +hMot : null), D2 = porDia(L), dias = Object.keys(D2).sort();
+  var mags = b.magics.filter(function (m) { return opsH(b.codigo, m).length; });
+  var titulo = b.codigo + ' · ' + b.activo + (hMot ? ' · motor ' + b.nombres[hMot] : '');
+  var h = '<h2>' + titulo + '</h2><div class="chips" id="h-mot"></div>';
+  // kpis por dia
+  var netos = dias.map(function (d) { return D2[d].neto; }), tot = netos.reduce(function (a, x) { return a + x; }, 0);
+  var ver = netos.filter(function (x) { return x > 0; }).length, roj = netos.filter(function (x) { return x < 0; }).length;
+  var mej = dias.length ? dias.reduce(function (a, d) { return D2[d].neto > D2[a].neto ? d : a; }) : null, peo = dias.length ? dias.reduce(function (a, d) { return D2[d].neto < D2[a].neto ? d : a; }) : null;
+  var rac = 0, racM = 0, rv = 0, rvM = 0, acc = 0, pico = 0, cai = 0; netos.forEach(function (x) { if (x < 0) { rac++; racM = Math.max(racM, rac); rv = 0; } else { rac = 0; if (x > 0) { rv++; rvM = Math.max(rvM, rv); } }
+    acc += x; pico = Math.max(pico, acc); cai = Math.min(cai, acc - pico); });
+  h += '<div class="kpis">' + [['Neto', sg(tot, 2) + ' $', cls(tot)], ['Días con operaciones', dias.length + ' · ' + L.length + ' ops', ''],
+    ['Días verdes / rojos', ver + ' / ' + roj + (dias.length ? ' (' + f(ver / dias.length * 100) + ' %)' : ''), ''], ['Promedio por día', sg(dias.length ? tot / dias.length : 0, 2) + ' $', cls(tot)],
+    ['Mejor día', mej ? sg(D2[mej].neto) + ' $ · ' + mej.slice(5) : '-', 'v'], ['Peor día', peo ? sg(D2[peo].neto) + ' $ · ' + peo.slice(5) : '-', 'r'],
+    ['Días rojos seguidos', rac + ' (máx ' + racM + ')', rac ? 'r' : ''], ['Días verdes seguidos máx', rvM, ''], ['Caída máx. (por días)', f(cai, 2) + ' $', 'r']
+  ].map(function (k) { return '<div class="kpi"><div>' + k[0] + '</div><b class="' + k[2] + '">' + k[1] + '</b></div>'; }).join('') + '</div>';
+  // detalle por motor (solo en la vista del bot completo)
+  if (!hMot && mags.length > 1) {
+    h += '<h2>Cada motor día a día</h2><div class="box" style="overflow-x:auto"><table class="d"><tr><th>Motor</th><th>Días</th><th>Verdes</th><th>Ops</th><th>Mejor día</th><th>Peor día</th><th>Neto $</th></tr>' +
+      mags.map(function (m) { var Lm = opsH(b.codigo, m), Dm = porDia(Lm), dm = Object.keys(Dm), vm = dm.filter(function (d) { return Dm[d].neto > 0; }).length;
+        var nm = Lm.reduce(function (a, o) { return a + o.neto; }, 0), xs = dm.map(function (d) { return Dm[d].neto; });
+        return '<tr class="hm" data-m="' + m + '"><td><b>' + b.nombres[m] + '</b></td><td>' + dm.length + '</td><td>' + (dm.length ? f(vm / dm.length * 100) + ' %' : '-') + '</td><td>' + Lm.length + '</td>' +
+          '<td class="v">' + sg(Math.max.apply(null, xs)) + '</td><td class="r">' + sg(Math.min.apply(null, xs)) + '</td><td class="' + cls(nm) + '"><b>' + sg(nm, 2) + '</b></td></tr>';
+      }).join('') + '</table><div class="leyenda">Toca un motor para ver su propio calendario y bitácora.</div></div>';
+  }
+  // calendario del mes
+  var meses = [...new Set(dias.map(function (d) { return d.slice(0, 7); }))];
+  if (!hMes || meses.indexOf(hMes) < 0) hMes = meses.length ? meses[meses.length - 1] : new Date().toISOString().slice(0, 7);
+  var im = meses.indexOf(hMes);
+  h += '<h2>Calendario</h2><div class="box"><div class="mesnav"><button id="m-ant"' + (im > 0 ? '' : ' disabled') + '>‹</button><b>' + MESES[+hMes.slice(5) - 1] + ' ' + hMes.slice(0, 4) + '</b><button id="m-sig"' + (im < meses.length - 1 ? '' : ' disabled') + '>›</button></div>' +
+    calendario(hMes, D2, b) + '<div class="leyenda">Verde gana, rojo pierde; cuanto más intenso, más grande el día. La última columna suma la semana.</div></div>';
+  // grafico diario
+  h += '<h2>Resultado de cada día y acumulado</h2><div class="box"><canvas id="g-hdia" height="200"></canvas></div>';
+  // bitacora
+  h += '<h2>Bitácora</h2><div class="box" style="overflow-x:auto"><table class="d"><tr><th>Día</th><th>Ops</th><th>G / P</th>' +
+    (!hMot && mags.length > 1 ? mags.map(function (m) { return '<th>' + b.nombres[m] + '</th>'; }).join('') : '') + '<th>Neto $</th><th>Acumulado $</th></tr>';
+  var ac = 0, filas = dias.map(function (d) { ac += D2[d].neto; return [d, ac]; }).reverse();
+  h += filas.map(function (x) { var d = x[0], y = D2[d];
+    return '<tr class="hd" data-d="' + d + '"><td>' + diaTxt(d) + '</td><td>' + y.ops + '</td><td>' + y.gan + ' / ' + (y.ops - y.gan) + '</td>' +
+      (!hMot && mags.length > 1 ? mags.map(function (m) { var v = y.mot[m]; return '<td class="' + cls(v) + '">' + (v === undefined ? '<span class="s">·</span>' : sg(v)) + '</td>'; }).join('') : '') +
+      '<td class="' + cls(y.neto) + '"><b>' + sg(y.neto, 2) + '</b></td><td class="' + cls(x[1]) + '">' + sg(x[1]) + '</td></tr>'; }).join('') + '</table></div>';
+  $('#h-det').innerHTML = h;
+  chips('#h-mot', [['', 'Todo el bot']].concat(mags.map(function (m) { return [String(m), b.nombres[m]]; })), hMot, function (k) { hMot = k; hMes = ''; detalleBot(); });
+  document.querySelectorAll('#h-det tr.hm').forEach(function (el) { el.onclick = function () { hMot = el.dataset.m; hMes = ''; detalleBot(); window.scrollTo(0, $('#h-det').offsetTop - 10); }; });
+  document.querySelectorAll('#h-det [data-d]').forEach(function (el) { el.onclick = function () { verDia(el.dataset.d, D2[el.dataset.d], b); }; });
+  if ($('#m-ant')) $('#m-ant').onclick = function () { hMes = meses[im - 1]; detalleBot(); };
+  if ($('#m-sig')) $('#m-sig').onclick = function () { hMes = meses[im + 1]; detalleBot(); };
+  var a2 = 0;
+  grafico('g-hdia', { data: { labels: dias.map(function (d) { return d.slice(5); }), datasets: [
+    { type: 'bar', label: 'Día', data: netos.map(function (x) { return Math.round(x * 100) / 100; }), backgroundColor: netos.map(function (x) { return x >= 0 ? '#3ecf8e' : '#f05d5e'; }), borderRadius: 3, order: 2 },
+    { type: 'line', label: 'Acumulado', data: netos.map(function (x) { a2 += x; return Math.round(a2 * 100) / 100; }), borderColor: '#6aa6ff', pointRadius: 0, tension: .2, order: 1 }] },
+    options: { plugins: { tooltip: { callbacks: { label: function (c) { return c.dataset.label + ': ' + sg(c.raw, 2) + ' $'; } } } } } });
+}
+function diaTxt(d) { var w = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'][new Date(d + 'T12:00:00Z').getUTCDay()]; return w + ' ' + d.slice(8) + '/' + d.slice(5, 7); }
+function calendario(mes, D2, b) {
+  var y = +mes.slice(0, 4), m = +mes.slice(5) - 1, n = new Date(Date.UTC(y, m + 1, 0)).getUTCDate(), ini = (new Date(Date.UTC(y, m, 1)).getUTCDay() + 6) % 7;
+  var ref = 0; Object.keys(D2).forEach(function (d) { if (d.slice(0, 7) === mes) ref = Math.max(ref, Math.abs(D2[d].neto)); });
+  var h = '<div class="cal"><div class="cw">lun</div><div class="cw">mar</div><div class="cw">mié</div><div class="cw">jue</div><div class="cw">vie</div><div class="cw">sáb</div><div class="cw">dom</div><div class="cw">semana</div>';
+  var sem = 0, ops = 0;
+  for (var i = 0; i < ini; i++) h += '<div class="cd vac"></div>';
+  for (var d = 1; d <= n; d++) {
+    var k = mes + '-' + ('0' + d).slice(-2), x = D2[k];
+    if (x) { sem += x.neto; ops += x.ops; }
+    h += x ? '<div class="cd" data-d="' + k + '" style="background:' + colorDia(x.neto, ref) + '"><span class="n">' + d + '</span><b>' + sg(x.neto) + '</b><span class="o">' + x.ops + ' op' + (x.ops > 1 ? 's' : '') + '</span></div>'
+      : '<div class="cd"><span class="n">' + d + '</span></div>';
+    if ((ini + d) % 7 === 0 || d === n) {
+      if (d === n) for (var j = (ini + d) % 7; j && j < 7; j++) h += '<div class="cd vac"></div>';
+      h += '<div class="cd cs"><b class="' + cls(sem) + '">' + (ops ? sg(sem) : '') + '</b><span class="o">' + (ops ? ops + ' ops' : '') + '</span></div>'; sem = 0; ops = 0;
+    }
+  }
+  return h + '</div>';
+}
+function verDia(d, x, b) {
+  if (!x) return;
+  var mags = [...new Set(x.L.map(function (o) { return o.magic; }))];
+  var h = '<button class="x" onclick="cerrarModal()">Cerrar</button>' +
+    '<h1 style="margin:0 0 2px">' + b.codigo + ' · ' + diaTxt(d) + ' ' + d.slice(0, 4) + '</h1><div class="s">' + b.activo + (hMot ? ' · motor ' + b.nombres[hMot] : '') + ' · hora del servidor de ' + (H.referencia_hora || '—') + '</div>' +
+    '<div class="kpis" style="margin-top:10px">' + [['Neto del día', sg(x.neto, 2) + ' $', cls(x.neto)], ['Operaciones', x.ops + ' (' + x.gan + ' ganadas)', '']].concat(mags.length > 1 ? mags.map(function (m) {
+      return ['Motor ' + b.nombres[m], sg(x.mot[m], 2) + ' $', cls(x.mot[m])]; }) : []).map(function (k) { return '<div class="kpi"><div>' + k[0] + '</div><b class="' + k[2] + '">' + k[1] + '</b></div>'; }).join('') + '</div>' +
+    '<h2>Operaciones del día</h2><div class="box" style="overflow-x:auto"><table class="d"><tr><th>Abrió</th><th>Cerró</th><th>Motor</th><th>Cuenta</th><th>Lado</th><th>Lotes</th><th>Neto $</th></tr>' +
+    x.L.map(function (o) { return '<tr><td>' + (o.t0 ? (o.t0.slice(0, 10) === d ? o.t0.slice(11) : o.t0.slice(5)) : '-') + '</td><td>' + o.t1.slice(11) + '</td><td>' + b.nombres[o.magic] + '</td>' +
+      '<td><span style="color:' + (D ? colorCta(o.cuenta) : '#8b93a7') + '">●</span> ' + hNom(o.cuenta) + '</td><td>' + (o.lado === 0 ? 'Compra' : o.lado === 1 ? 'Venta' : '-') + '</td><td>' + (o.vol === null ? '-' : f(o.vol, 2)) + '</td>' +
+      '<td class="' + cls(o.neto) + '"><b>' + sg(o.neto, 2) + '</b></td></tr>'; }).join('') + '</table></div>';
+  $('#modal-in').innerHTML = h; $('#modal').style.display = 'block';
+}
+function hNom(id) { var c = H.cuentas.find(function (x) { return x.cuenta === id; }); return c ? c.nombre : id; }
+function cerrarModal() { $('#modal').style.display = 'none'; }
+var VISTAS = { inicio: inicio, real: camino, ranking: ranking, comparar: comparar, historial: historial, diario: diario, freno: freno }, actual = 'inicio';
 document.querySelectorAll('nav button').forEach(function (b) { b.onclick = function () {
   actual = b.dataset.v; document.querySelectorAll('nav button').forEach(function (x) { x.classList.toggle('on', x === b); });
   document.querySelectorAll('.vista').forEach(function (v) { v.classList.toggle('on', v.id === 'v-' + actual); }); VISTAS[actual](); window.scrollTo(0, 0); }; });
 $('#modal').onclick = function (e) { if (e.target.id === 'modal') $('#modal').style.display = 'none'; };
-function cargar() { fetch('/api/resumen').then(function (r) { return r.json(); }).then(function (d) { D = d;
+function cargar() { fetch('/api/resumen').then(function (r) { return r.json(); }).then(function (d) { D = d; H = null; SAL = null;
   $('#gen').textContent = 'Bots en ' + (d.cuentas || []).length + ' cuentas'; VISTAS[actual](); }); }
 cargar();
 // --- estado de los datos y actualizacion a pedido ---
